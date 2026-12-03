@@ -22,6 +22,7 @@ function label(method) {
     "worlds.purge": "永久删除存档", "worlds.create": "创建存档", "worlds.update": "保存存档设置",
     "launch.start": "启动游戏", "launch.stop": "停止游戏", "map-preview.render": "生成地图预览",
     "architecture.prepare": "准备地形导入", "architecture.paste": "写入地形导入",
+    "worlds.clone": "复制存档",
   }[method] || method;
 }
 
@@ -39,31 +40,40 @@ class ActivityCenter extends EventEmitter {
     this.persistenceError = "";
   }
   eventKey(value) {
-    return [value.method, value.level, value.projectId || "", value.source || "", value.message].join("\0");
+    return [value.method, value.level, value.projectId || "", value.source || "", value.details?.sessionId || "", value.details?.requestId || "", value.message].join("\0");
   }
   async load() {
     try {
-      const text = await fs.readFile(this.file, "utf8");
-      for (const line of text.split(/\r?\n/).filter(Boolean).slice(-5000)) {
+      const events = new Map();
+      const input = require("node:fs").createReadStream(this.file, {encoding:"utf8"});
+      for await (const line of require("node:readline").createInterface({input, crlfDelay:Infinity})) {
         try {
           const value = JSON.parse(line);
           if (value.kind === "task") this.tasks.set(value.task.id, value.task);
-          else if (value.kind === "event") this.events.push(value.event);
-          else if (value.kind === "event-update") {
-            const event = this.events.find((item) => item.id === value.event.id);
+          else if (value.kind === "event") {
+            events.set(value.event.id, value.event);
+            if (events.size > 3000) events.delete(events.keys().next().value);
+          } else if (value.kind === "event-update") {
+            const event = events.get(value.event.id);
             if (event) Object.assign(event, value.event);
           }
         } catch { /* 保留可读性：损坏行不阻止工具箱启动。 */ }
       }
+      this.events = [...events.values()];
+      this.trimTasks();
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
     }
     const now = Date.now();
     for (const event of this.events) {
       const time = Date.parse(event.lastTime || event.time);
-      if (Number.isFinite(time) && now - time < this.dedupeWindowMs)
+      if (event.level === "error" && Number.isFinite(time) && now - time < this.dedupeWindowMs)
         this.recent.set(this.eventKey(event), event);
     }
+  }
+  trimTasks() {
+    const ended = [...this.tasks.values()].filter(t => t.status !== "running");
+    for (const t of ended.slice(0, Math.max(0, ended.length - 100))) this.tasks.delete(t.id);
   }
   async compact() {
     const temporary = this.file + ".compact-" + crypto.randomUUID() + ".tmp";
@@ -92,14 +102,15 @@ class ActivityCenter extends EventEmitter {
   emitState() {
     this.emit("state", this.snapshot());
   }
-  event({ method, level = "info", message, projectId = null, operationId = null, source = "ui", details = null }) {
+  event({ method, level = "info", message, projectId = null, operationId = null, source = "ui", details = null, incident = false }) {
     const now = new Date().toISOString();
-    const key = [method, level, projectId || "", source || "", message].join("\0");
+    const key = this.eventKey({ method, level, projectId, source, message, details });
     const previous = level === "error" ? this.recent.get(key) : null;
-    if (previous && Date.parse(previous.lastTime || previous.time) + this.dedupeWindowMs >= Date.now()) {
+    if (previous && (incident ? details.count > 1 : Date.parse(previous.lastTime || previous.time) + this.dedupeWindowMs >= Date.now())) {
       previous.repeatCount = (previous.repeatCount || 1) + 1;
       previous.lastTime = now;
-      this.append({ kind: "event-update", event: { id: previous.id, repeatCount: previous.repeatCount, lastTime: previous.lastTime } }).catch(() => {});
+      if (details) previous.details = details;
+      this.append({ kind: "event-update", event: { id: previous.id, repeatCount: previous.repeatCount, lastTime: previous.lastTime, ...(details ? {details} : {}) } }).catch(() => {});
       this.emitState();
       return previous;
     }
@@ -107,7 +118,10 @@ class ActivityCenter extends EventEmitter {
     if (level === "error") this.recent.set(key, value);
     this.persistenceError = "";
     this.events.push(value);
-    if (this.events.length > 3000) this.events.splice(0, this.events.length - 3000);
+    if (this.events.length > 3000) {
+      const removed = this.events.shift(), oldKey = this.eventKey(removed);
+      if (this.recent.get(oldKey) === removed) this.recent.delete(oldKey);
+    }
     this.append({ kind: "event", event: value }).catch(() => {});
     this.emitState();
     return value;
@@ -130,7 +144,7 @@ class ActivityCenter extends EventEmitter {
     this.append({ kind: "task", task }).catch(() => {});
     this.emitState();
   }
-  finish(id, status, error = "") {
+  finish(id, status, error = "", code) {
     const task = this.tasks.get(id);
     if (!task) return;
     task.status = status;
@@ -139,17 +153,18 @@ class ActivityCenter extends EventEmitter {
       task.completed = task.total;
     }
     task.error = error;
+    this.trimTasks();
     task.finishedAt = new Date().toISOString();
     task.message = status === "success" ? "已完成" : status === "cancelled" ? "已取消" : error || "执行失败";
     this.append({ kind: "task", task }).catch(() => {});
-    this.event({ method: task.method, level: status === "success" ? "info" : "error", message: task.message, projectId: task.projectId, operationId: id, source: task.source });
+    this.event({ method: task.method, level: status === "failed" ? (code === "WORLD_BUSY" ? "warning" : "error") : "info", message: task.message, projectId: task.projectId, operationId: id, source: task.source });
   }
   background(method, operation, meta = {}) {
     const task = this.start(method, meta);
     Promise.resolve().then(() => operation({
       task,
       update: patch => this.update(task.id, patch),
-    })).then(() => this.finish(task.id, "success"), error => this.finish(task.id, "failed", error.message || String(error)));
+    })).then(() => this.finish(task.id, "success"), error => this.finish(task.id, "failed", error.message || String(error), error.code));
     return { operationId: task.id };
   }
   snapshot({ projectId = "", level = "all" } = {}) {

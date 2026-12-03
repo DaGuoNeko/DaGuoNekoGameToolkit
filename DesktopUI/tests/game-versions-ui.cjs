@@ -40,7 +40,7 @@ const { testResultsRoot } = require("./fixtures/artifacts.cjs");
       .getByRole("button", { name: "设置", exact: true })
       .click();
     await page
-      .getByText("已发现的程序尚未通过自动联机验证，可切换到“手动启动”选择。", {
+      .getByText("当前筛选下没有可用版本，可切换到“普通启动”查看已安装程序。", {
         exact: true,
       })
       .waitFor();
@@ -63,6 +63,9 @@ const { testResultsRoot } = require("./fixtures/artifacts.cjs");
     await page
       .getByRole("combobox", { name: "版本筛选", exact: true })
       .click();
+    await page.getByRole("option", { name: "独立主机：仅显示已验证版本", exact: true }).click();
+    await page.getByText("当前筛选下没有可用版本，可切换到“普通启动”查看已安装程序。", { exact: true }).waitFor();
+    await page.getByRole("combobox", { name: "版本筛选", exact: true }).click();
     await page
       .getByRole("option", {
         name: "普通启动：显示全部版本",

@@ -230,6 +230,14 @@ class HostIsolation {
           : null,
     };
   }
+  async validateLauncher(launcher) {
+    const info = await stat(launcher);
+    if (!path.isAbsolute(launcher) || !/\.exe$/i.test(launcher) || !info?.isFile())
+      throw Error("找不到有效的 mcdk.exe，请检查启动器设置");
+    if (same(launcher, path.join(this.runtime, "mcdk.exe")) &&
+        (await this.digest(launcher)) !== MCDK_HASH)
+      throw Error("内置 MCDK 构建校验失败，请完整解压新版工具箱");
+  }
   async prepare(worldId, config, launcher, runDirectory, allowPrivate = true) {
     // Preserve legacy/custom launcher compatibility, but never allow it to run
     // a second host by pretending that its shared deployment is isolated.

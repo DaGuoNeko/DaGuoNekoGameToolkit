@@ -83,7 +83,6 @@ class GameLogs {
     });
     this.archive = new SessionHistory(archiveDirectory, () => {});
     this.records = new Map();
-    this.queue = Promise.resolve();
     this.closed = false;
     this.timer = setInterval(
       () =>
@@ -94,11 +93,6 @@ class GameLogs {
       interval,
     );
     this.timer.unref();
-  }
-  run(fn) {
-    const task = this.queue.then(fn);
-    this.queue = task.catch(() => {});
-    return task;
   }
   record(worker) {
     const id = worker.session.id;
@@ -139,6 +133,7 @@ class GameLogs {
       message:
         r?.message ||
         "等待本客户端的原版日志；请在游戏的创作者设置中开启内容日志文件。",
+      ...(r?.failure ? { failure: {...r.failure}, retryAt:r.retryAt } : {}),
       files: r ? [...r.files.keys()] : [],
       error: r?.error || this.error || "",
     };
@@ -252,153 +247,158 @@ class GameLogs {
     }
     r.files.clear();
   }
-  tick() {
-    // Skip queued timer ticks when a process query is still in flight.
-    if (this.closed || this.ticking) return Promise.resolve();
-    this.ticking = true;
-    return this.run(async () => {
-      for (const worker of this.workers()) {
-        if (this.closed) break;
-        if (!worker.session) continue;
-        let r = this.records.get(worker.session.id);
-        if (!worker.session.running) {
-          if (r && !r.finished) await this.finishRecord(r);
-          continue;
-        }
-        r = this.record(worker);
-        if (r.finished) continue;
-        try {
-          const identity = this.identity(worker);
-          if (!identity) {
-            r.message = "等待本客户端的游戏进程身份";
-            continue;
-          }
-          const signature = JSON.stringify(identity);
-          if (r.signature && signature !== r.signature) {
-            await this.closeFiles(r);
-            r.phase = "error";
-            r.message = "客户端进程身份已变化，已停止原版日志采集";
-            r.finished = true;
-            await r.history.finish();
-            continue;
-          }
-          if (Date.now() - r.discoveredAt >= this.discoveryInterval) {
-            r.discoveredAt = Date.now();
-            let directory = r.directory || this.directory;
-            let owned = await this.discover(
+  async tick() {
+    if (this.closed) return;
+    await Promise.all(this.workers().map(worker => {
+      if (!worker.session) return;
+      const r = worker.session.running ? this.record(worker) : this.records.get(worker.session.id);
+      if (!r || r.finished || r.pending || r.finishing) return;
+      if (!worker.session.running) return this.finish(r.id);
+      if (Date.now() < r.retryAt) return;
+      r.pending = this.poll(worker, r).finally(() => { r.pending = null; });
+      return r.pending;
+    }));
+  }
+  async poll(worker, r) {
+    try {
+      const identity = this.identity(worker);
+      if (!identity) {
+        r.message = "等待本客户端的游戏进程身份";
+        return;
+      }
+      const signature = JSON.stringify(identity);
+      if (r.signature && signature !== r.signature) {
+        await this.closeFiles(r);
+        r.phase = "error";
+        r.message = "客户端进程身份已变化，已停止原版日志采集";
+        r.finished = true;
+        await r.history.finish();
+        return;
+      }
+      if (Date.now() - r.discoveredAt >= this.discoveryInterval) {
+        r.discoveredAt = Date.now();
+        let directory = r.directory || this.directory;
+        let owned = await this.discover(
+          this.runtime,
+          directory,
+          worker,
+          identity,
+        );
+        const privateDirectory =
+          worker.worlds?.appDataOverride &&
+          path.join(
+            worker.worlds.appDataOverride,
+            "MinecraftPE_Netease",
+            "logs",
+          );
+        if (!owned.files.length) {
+          for (const candidate of [
+            ...new Set([this.directory, privateDirectory].filter(Boolean)),
+          ]) {
+            if (candidate === directory) continue;
+            const alternate = await this.discover(
               this.runtime,
-              directory,
+              candidate,
               worker,
               identity,
             );
-            const privateDirectory =
-              worker.worlds?.appDataOverride &&
-              path.join(
-                worker.worlds.appDataOverride,
-                "MinecraftPE_Netease",
-                "logs",
-              );
-            if (!owned.files.length) {
-              for (const candidate of [
-                ...new Set([this.directory, privateDirectory].filter(Boolean)),
-              ]) {
-                if (candidate === directory) continue;
-                const alternate = await this.discover(
-                  this.runtime,
-                  candidate,
-                  worker,
-                  identity,
-                );
-                if (alternate.files.length) {
-                  owned = alternate;
-                  directory = candidate;
-                  break;
-                }
-              }
+            if (alternate.files.length) {
+              owned = alternate;
+              directory = candidate;
+              break;
             }
+          }
+        }
+        if (
+          this.closed ||
+          !worker.session.running ||
+          JSON.stringify(this.identity(worker)) !== signature
+        )
+          return;
+        if (r.startedAt && r.startedAt !== owned.startedAt)
+          throw Error("原版日志的进程创建时间已变化");
+        r.startedAt = owned.startedAt;
+        r.signature = signature;
+        if (r.directory && directory !== r.directory) {
+          await this.closeFiles(r);
+          r.cursors.clear();
+        }
+        r.directory = directory;
+        if (owned.files.length && !r.initialized) {
+          await r.history.begin({
+            id: r.id,
+            projectId: worker.session.projectId,
+            projectName: worker.session.projectName,
+            worldId: worker.session.worldId,
+            worldName: worker.session.worldName,
+            startedAt: worker.session.startedAt,
+            channel: "game",
+          });
+          r.initialized = true;
+        }
+        for (const [name, f] of r.files) {
+          if (!owned.files.includes(name)) {
+            await this.read(r, f, true);
+            r.cursors.set(name, { ...f, handle: undefined });
+            await f.handle.close();
+            r.files.delete(name);
+          }
+        }
+        for (const name of owned.files) {
+          const previous = r.files.get(name);
+          if (previous) {
+            const current = await fs.lstat(path.join(directory, name));
+            if (!current.isFile() || current.isSymbolicLink())
+              throw Error("原版日志路径已变化");
             if (
-              this.closed ||
-              !worker.session.running ||
-              JSON.stringify(this.identity(worker)) !== signature
+              current.ino === previous.ino &&
+              current.dev === previous.dev
             )
               continue;
-            if (r.startedAt && r.startedAt !== owned.startedAt)
-              throw Error("原版日志的进程创建时间已变化");
-            r.startedAt = owned.startedAt;
-            r.signature = signature;
-            if (r.directory && directory !== r.directory) {
-              await this.closeFiles(r);
-              r.cursors.clear();
-            }
-            r.directory = directory;
-            if (owned.files.length && !r.initialized) {
-              await r.history.begin({
-                id: r.id,
-                projectId: worker.session.projectId,
-                projectName: worker.session.projectName,
-                worldId: worker.session.worldId,
-                worldName: worker.session.worldName,
-                startedAt: worker.session.startedAt,
-                channel: "game",
-              });
-              r.initialized = true;
-            }
-            for (const [name, f] of r.files) {
-              if (!owned.files.includes(name)) {
-                await this.read(r, f, true);
-                r.cursors.set(name, { ...f, handle: undefined });
-                await f.handle.close();
-                r.files.delete(name);
-              }
-            }
-            for (const name of owned.files) {
-              const previous = r.files.get(name);
-              if (previous) {
-                const current = await fs.lstat(path.join(directory, name));
-                if (!current.isFile() || current.isSymbolicLink())
-                  throw Error("原版日志路径已变化");
-                if (
-                  current.ino === previous.ino &&
-                  current.dev === previous.dev
-                )
-                  continue;
-                await this.read(r, previous, true);
-                await previous.handle.close();
-                r.files.delete(name);
-                r.cursors.delete(name);
-              }
-              const f = await this.openFile(
-                name,
-                owned.startedAt,
-                r.cursors.get(name),
-                directory,
-              );
-              r.files.set(name, f);
-              this.append(
-                r,
-                "system",
-                "已按游戏 PID 确认日志来源：" +
-                  name +
-                  (f.offset ? "（文件较大，从末尾 1 MiB 开始读取）" : ""),
-              );
-            }
-            r.error = "";
-            r.phase = r.files.size ? "capturing" : "waiting";
-            r.message = r.files.size
-              ? "正在读取本客户端的原版内容 / 引擎日志"
-              : "游戏尚未打开日志文件，请在创作者设置中开启内容日志文件。";
+            await this.read(r, previous, true);
+            await previous.handle.close();
+            r.files.delete(name);
+            r.cursors.delete(name);
           }
-          for (const file of r.files.values()) await this.read(r, file);
-        } catch (error) {
-          r.phase = "error";
-          r.message = error.message;
-          this.onError({ method: "game.logs", message: error.message });
-          await this.closeFiles(r);
+          const f = await this.openFile(
+            name,
+            owned.startedAt,
+            r.cursors.get(name),
+            directory,
+          );
+          r.files.set(name, f);
+          this.append(
+            r,
+            "system",
+            "已按游戏 PID 确认日志来源：" +
+              name +
+              (f.offset ? "（文件较大，从末尾 1 MiB 开始读取）" : ""),
+          );
         }
+        r.error = "";
+        r.phase = r.files.size ? "capturing" : "waiting";
+        r.message = r.files.size
+          ? "正在读取本客户端的原版内容 / 引擎日志"
+          : "游戏尚未打开日志文件，请在创作者设置中开启内容日志文件。";
       }
-    }).finally(() => {
-      this.ticking = false;
-    });
+      for (const file of r.files.values()) await this.read(r, file);
+      if (r.failure) {
+        this.onError({ method:"game.logs.recovered", level:"info", sessionId:r.id, worldId:worker.session.worldId,
+          message:"原版日志采集已恢复", details:{...r.failure} });
+        r.failure = null;
+      }
+    } catch (error) {
+      r.phase = "error";
+      r.message = error.message;
+      const now = Date.now(), last = r.failure;
+      const count = last?.message === error.message ? last.count + 1 : 1;
+      r.failure = { message:error.message, count, firstTime:count === 1 ? now : last.firstTime, lastTime:now };
+      r.retryAt = now + [10000,30000,60000][Math.min(count-1,2)];
+      r.discoveredAt = 0;
+      this.onError({ method:"game.logs", sessionId:r.id, worldId:worker.session.worldId, message:error.message,
+        details:{...r.failure}, incident:true });
+      await this.closeFiles(r);
+    }
   }
   async finishRecord(r) {
     if (r.finished) return;
@@ -426,10 +426,8 @@ class GameLogs {
     }
   }
   finish(id) {
-    return this.run(async () => {
-      const r = this.records.get(id);
-      if (r) await this.finishRecord(r);
-    });
+    const r = this.records.get(id);
+    if (r) return r.finishing ||= Promise.resolve(r.pending).then(() => this.finishRecord(r));
   }
   clear(id) {
     const r = this.records.get(id);
@@ -446,9 +444,7 @@ class GameLogs {
   async dispose() {
     this.closed = true;
     clearInterval(this.timer);
-    await this.run(async () => {
-      for (const r of this.records.values()) await this.finishRecord(r);
-    });
+    await Promise.all([...this.records.keys()].map(id => this.finish(id)));
   }
 }
 module.exports = { GameLogs, ownedLogFiles, logName };

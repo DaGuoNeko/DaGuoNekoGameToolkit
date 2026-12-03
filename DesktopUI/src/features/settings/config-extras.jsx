@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Button, Field, Section, Select } from "../../app/ui.jsx";
 
-export function GameDiscovery({ value, change, report }) {
+export function GameDiscovery({ value, change, report, independentWorlds, customLauncher }) {
   const [games, setGames] = useState([]),
     [busy, setBusy] = useState(false),
     [message, setMessage] = useState(""),
@@ -10,6 +10,9 @@ export function GameDiscovery({ value, change, report }) {
     [matrix, setMatrix] = useState([]),
     [checking, setChecking] = useState(false);
   const alive = useRef(false);
+  const visibleGames = games.filter(game =>
+    scope === "all" || (scope === "host" ? game.engineProfile?.isolatedHost : game.engineProfile?.autoJoin),
+  );
   useEffect(() => {
     alive.current = true;
     window.toolkit.call("games.supported").then((rows) => {
@@ -80,7 +83,8 @@ export function GameDiscovery({ value, change, report }) {
       </Button>
       <Field label="版本筛选">
         <Select value={scope} onChange={setScope} options={[
-          { value: "auto", label: "自动联机：仅显示已验证版本" },
+            { value: "auto", label: "自动联机：显示已验证及可探测版本" },
+            { value: "host", label: "独立主机：仅显示已验证版本" },
           { value: "all", label: "普通启动：显示全部版本" },
         ]} />
       </Field>
@@ -89,7 +93,7 @@ export function GameDiscovery({ value, change, report }) {
           <Select
             value={value}
             placeholder="请选择游戏版本"
-            options={games.filter(game => scope === "all" || game.engineProfile?.autoJoin).map((game) => ({
+            options={visibleGames.map((game) => ({
               value: game.path,
               label: `${game.engineVersion || game.version} · ${game.engineProfile?.label || "未验证 · 仅手动启动"} · ${game.path}`,
             }))}
@@ -97,8 +101,11 @@ export function GameDiscovery({ value, change, report }) {
           />
         </Field>
       )}
-      {!busy && games.length > 0 && scope === "auto" && !games.some(game => game.engineProfile?.autoJoin) && (
-        <p className="muted">已发现的程序尚未通过自动联机验证，可切换到“手动启动”选择。</p>
+      {!busy && games.length > 0 && !visibleGames.length && (
+        <p className="muted">当前筛选下没有可用版本，可切换到“普通启动”查看已安装程序。</p>
+      )}
+      {value && !checking && current && !current.error && independentWorlds !== undefined && (
+        <p className="muted">使用默认游戏程序的存档：{!independentWorlds ? "已关闭独立主机" : customLauncher ? "自定义启动器使用兼容模式" : current.profile?.isolatedHost ? "此构建可以启动独立主机" : "此构建使用兼容单主机模式"}。</p>
       )}
       {value && (
         <p className="muted" role="status">

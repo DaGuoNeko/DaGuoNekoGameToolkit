@@ -1,3 +1,4 @@
+const path = require("node:path");
 const LIBRARY_NAME = "DaGuoNekoGameToolkit";
 const ID = /^w_[a-f0-9]{32}$/;
 function managedId(folder) {
@@ -8,4 +9,8 @@ function managedId(folder) {
     : null;
 }
 const folderFor = (id) => `${LIBRARY_NAME}/${id}`;
-module.exports = { LIBRARY_NAME, ID, managedId, folderFor };
+function overlappingPaths(a, b) {
+  const from = path.resolve(a).toLowerCase(), to = path.resolve(b).toLowerCase();
+  return from === to || from.startsWith(path.join(to, path.sep)) || to.startsWith(path.join(from, path.sep));
+}
+module.exports = { LIBRARY_NAME, ID, managedId, folderFor, overlappingPaths };

@@ -6,6 +6,23 @@ const crypto = require("node:crypto");
 const byHash = new Map(Object.entries(profiles));
 const cache = new Map();
 const stamp = (s) => [s.dev, s.ino, s.size, s.mtimeMs, s.ctimeMs].join(":");
+function adaptiveProfile(file, digest) {
+  const normalized = file.replaceAll("\\", "/").toLowerCase();
+  const match = normalized.match(
+    /\/minecraftpe_netease\/(\d+(?:\.\d+)+)\/minecraft\.windows\.exe$/,
+  );
+  if (!match) return null;
+  return {
+    digest,
+    version: match[1],
+    autoJoin: true,
+    isolatedHost: false,
+    isolatedClient: false,
+    adaptive: true,
+    remoteNetwork: false,
+    label: "自动探测联机 · 隔离待验证",
+  };
+}
 function profileForDigest(digest) {
   const profile = byHash.get(digest);
   return profile ? { digest, ...profile } : null;
@@ -35,7 +52,7 @@ async function inspectEngine(file) {
   )
     throw Error("游戏程序在检查期间发生变化");
   const digest = hash.digest("hex"),
-    profile = profileForDigest(digest);
+    profile = profileForDigest(digest) || adaptiveProfile(real, digest);
   const value = {
     file: real,
     digest,

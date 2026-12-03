@@ -10,6 +10,8 @@
 
 当前工具目录以安装实例 `tools/list` 为准，包含客户端控制、配置/存档、固定拍摄、运行时地形探针、架构导入，以及模组内容、模型和 NPC 皮肤接口。更新源码后需要构建并重新启动对应工具箱实例，已有发行程序不会自动获得接口。按领域理解工具即可，不要依赖工具总数。
 
+`preview_world_launch` 可在不启动游戏的情况下检查存档的有效版本、版本来源、预计主机模式及阻塞原因。`toolbox_status.pendingStarts` 返回本工具箱的排队与准备状态。实际启动仍会核对资源、存档占用和配置，写操作继续显式绑定目标实例及会话。
+
 | 范围 | 新工具 | 约束 |
 |---|---|---|
 | 就绪 | `client_readiness`、`wait_client_ready` | 分别返回连接、世界、玩家、当前 UI、阻塞原因；渲染未验证时明确为 unknown |
@@ -29,6 +31,27 @@
 
 模组内容、模型和 NPC 皮肤调用与界面相同的服务。`read_content` 用 `view=entries` 或 `view=files` 分页，`limit` 最多 100。几何、贴图和动画的路径必须来自这些列表或 `list_models`。贴图和皮肤图片以 MCP image 返回；保存贴图时提交 `data:image/png;base64,` 加图片数据，并带上 `revision`。新建模型只写入工具箱草稿目录。写入需要 `confirmed=true`，同一次重试复用 `requestId`。结果过大时明确拒绝。
 
+## 效果图与编辑器截图
+
+以下工具直接返回 MCP PNG image 和来源说明，不写回模型、皮肤或存档，也不切换当前页面：
+
+| 工具 | 参数与用途 |
+|---|---|
+| `capture_skin_preview` | `id` 指定已保存皮肤，生成实际 PNG 贴到人型或自定义 NPC 几何体后的静止姿势 |
+| `capture_model_preview` | `path`、`identifier` 指定几何；可选 `texturePath` 指定默认贴图，自动读取面绑定贴图；`displaySlot` 可预览显示槽位 |
+| `capture_texture_preview` | `path` 指定 PNG；同时传 `modelPath`、`identifier` 可叠加立方体及网格 UV 轮廓 |
+| `capture_animation_preview` | 模型参数加 `animationPath`、`animationId`、`time`，生成指定时间的骨骼姿势 |
+| `capture_controller_preview` | 模型参数加 `controllerPath`、`controllerId`，可选起始 `state`；从零以 0.05 秒步长模拟至 `time`，返回实际状态、混合权重、过渡、条件和最近 50 条转移 |
+| `capture_toolbox_window` | 无参数，截取当前主窗口，包含可见的未保存草稿与编辑器界面；不切页、不抢焦点，最小化时拒绝 |
+
+效果图的 `width`、`height` 为 128–1024，默认 640；`background` 支持 transparent（默认）、dark、light。三维图的 `view` 支持 perspective（默认）、south/north/east/west/top/bottom，以及 four（顶、透视、前、右四视图）。动画和控制器 `time` 为 0–60 秒；`queries` 只接受编辑器现有的七项模拟查询，例如 `{"query.is_moving":1,"query.ground_speed":2}`，缺失的必需查询明确失败。
+
+效果图标记 `source=saved`，只读取已保存内容，附带文件哈希或皮肤 revision；生成前后复核来源，变化则拒绝返回旧图。查看当前未保存草稿使用 `capture_toolbox_window`，返回 `source=visible-ui` 与 `mayContainUnsavedDraft=true`。主窗口截图不包含外部嵌入的原生编辑器和游戏进程，游戏截图继续用 `capture_client_window`。
+
+模型使用与工作台相同的几何构建、相机和动画采样逻辑；未指定默认贴图时未绑定的面显示无贴图材质，并报告数量。人型皮肤按目标选择标准/纤细模型；自定义 NPC 将当前皮肤作为单贴图几何预览，不保证游戏材质、槽位映射与最终渲染一致，没有几何体则明确报错，可回退 `read_skin` 读取原贴图。动画效果事件不执行，忽略的声音/粒子/timeline 轨道列入 `ignoredEffects`；不支持的状态事件与查询会拒绝预览。
+
+隐藏渲染窗口保持 sandbox/contextIsolation、禁用 Node 与网络，只接受所属主框架的专用 IPC，20 秒超时后销毁；同时只渲染一张，忙时返回 `PREVIEW_BUSY`。输入总量限制 20MB、PNG 最大 2048×2048、贴图总像素最多 1600 万。所有本地效果图均标记 `gameValidated=false`，不代表真实游戏加载验收。
+
 ## 会话和结果语义
 
 先 `toolbox_status` 获取 instanceId，再 `list_clients` 获取 sessionId/generation。创建配置、导入、克隆和固定拍摄需要独立 requestId；同一次调用重试必须复用相同 ID 和参数，不能因为超时换新 ID。工具箱重启后旧 instanceId 失效。其他写操作结果不明时先读取状态，不自动重放。
@@ -45,7 +68,7 @@
 
 架构导入按以下顺序调用：
 
-1. `terrain_prepare`：准备 Java/基岩来源副本，Java 由 Chunker 转换；可选 `externalDataRoot` 将任务、运行快照、备份和游戏日志放入用户指定的独立目录。
+1. `terrain_prepare`：准备 Java、基岩或旧版 Alpha `.schematic` 来源副本。Java 和 `kind: "schematic"` 需要指定 Chunker CLI JAR；建筑模板的来源坐标从 `0,0,0` 开始，维度为 0。可选 `externalDataRoot` 将任务、运行快照、备份和游戏日志放入用户指定的独立目录。
 2. `terrain_capture_source`：指定 `sourceDimension` 与源坐标，读取来源方块快照。
 3. `terrain_preview`：指定 `targetDimension`，使用目标坐标或 `offset`（例如 `[0,-94,0]`），选择 `overwrite`/`keep` 和 `includeAir`；只生成预览与写入计划。
 4. `terrain_apply`：传入当前 `previewId` 和 `confirmed:true` 执行写入；目标会话、玩家、维度或预览身份变化会拒绝。

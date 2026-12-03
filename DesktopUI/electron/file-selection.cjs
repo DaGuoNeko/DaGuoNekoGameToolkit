@@ -19,6 +19,25 @@ async function verifySelection(record) {
   if (current.identity !== record.identity || key(current.real) !== key(record.real)) throw Error("所选文件或目录已变化，请重新选择");
   return current;
 }
+async function readSelectedFile(record, maxBytes, label) {
+  await verifySelection(record);
+  const handle = await fs.open(record.path, "r");
+  try {
+    const before = await handle.stat({ bigint: true });
+    if (!before.isFile() || before.size > BigInt(maxBytes) || identity(before, "file") !== record.identity)
+      throw Error(label + "已变化或超过读取上限");
+    const bytes = Buffer.alloc(Number(before.size));
+    let offset = 0;
+    while (offset < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+      if (!bytesRead) throw Error(label + "在读取时变化");
+      offset += bytesRead;
+    }
+    if (identity(await handle.stat({ bigint: true }), "file") !== record.identity) throw Error(label + "在读取时变化");
+    await verifySelection(record);
+    return bytes;
+  } finally { await handle.close(); }
+}
 class FileSelections {
   constructor({ttlMs=30*60*1000,maxEntries=256,now=()=>Date.now()}={}) {
     Object.assign(this,{ttlMs,maxEntries,now}); this.entries=new Map(); this.savedImage=null;
@@ -28,8 +47,8 @@ class FileSelections {
     for(const [id,entry] of this.entries) if(entry.expires<=this.now()) this.entries.delete(id);
   }
   async allow(file,kind) {
-    if(!["directory","archive","image","chunker"].includes(kind))throw Error("选择用途无效");
-    if(kind==="archive"&&!/\.(zip|mcworld)$/i.test(file)||kind==="chunker"&&!/\.jar$/i.test(file)||kind==="image"&&!/\.(png|jpe?g|webp|bmp|gif)$/i.test(file))throw Error("所选文件类型不支持");
+    if(!["directory","archive","image","chunker","schematic"].includes(kind))throw Error("选择用途无效");
+    if(kind==="archive"&&!/\.(zip|mcworld)$/i.test(file)||kind==="chunker"&&!/\.jar$/i.test(file)||kind==="image"&&!/\.(png|jpe?g|webp|bmp|gif)$/i.test(file)||kind==="schematic"&&!/\.schematic$/i.test(file))throw Error("所选文件类型不支持");
     const record=await inspectSelection(file,kind==="directory"?"directory":"file");
     this.prune();
     const id=kind+":"+key(file); this.entries.delete(id);
@@ -59,18 +78,8 @@ class FileSelections {
   async readImage(file,maxBytes=20*1024**2) {
     const record=this.savedImage && typeof file==="string" && key(this.savedImage.path)===key(file)
       ? this.savedImage : await this.require(file,"image");
-    await verifySelection(record);
-    const handle=await fs.open(record.path,"r");
-    try {
-      const before=await handle.stat({bigint:true});
-      if(!before.isFile() || before.size>BigInt(maxBytes) || identity(before,"file")!==record.identity) throw Error("图片已变化或超过读取上限");
-      const bytes=Buffer.alloc(Number(before.size)); let offset=0;
-      while(offset<bytes.length) { const {bytesRead}=await handle.read(bytes,offset,bytes.length-offset,offset); if(!bytesRead) throw Error("图片在读取时变化");offset+=bytesRead; }
-      if(identity(await handle.stat({bigint:true}),"file")!==record.identity) throw Error("图片在读取时变化");
-      await verifySelection(record);
-      return bytes;
-    } finally {await handle.close();}
+    return readSelectedFile(record, maxBytes, "图片");
   }
   dispose(){clearInterval(this.timer);this.entries.clear();this.savedImage=null;}
 }
-module.exports={FileSelections,inspectSelection,verifySelection};
+module.exports={FileSelections,inspectSelection,verifySelection,readSelectedFile};

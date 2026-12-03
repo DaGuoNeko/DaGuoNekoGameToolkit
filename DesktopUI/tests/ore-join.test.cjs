@@ -1,6 +1,9 @@
 const { test } = require("node:test"),
   assert = require("node:assert/strict"),
-  vm = require("node:vm");
+  vm = require("node:vm"),
+  fs = require("node:fs/promises"),
+  path = require("node:path"),
+  os = require("node:os");
 const {
   OreJoin,
   hostIdentity,
@@ -8,7 +11,10 @@ const {
   scripts,
 } = require("../electron/domains/client/ore-join.cjs");
 const { OreCdp } = require("../electron/domains/client/ore-cdp.cjs");
-const { checkEngine } = require("../electron/domains/client/ore-native.cjs");
+const {
+  checkEngine,
+  checkNetworkEngine,
+} = require("../electron/domains/client/ore-native.cjs");
 const target = {
   owner: "Host",
   name: "含空格 世界",
@@ -96,6 +102,20 @@ test("unsupported executable is rejected before any game process or native initi
       error.message.includes("3.10.0.420447") &&
       error.message.includes("3.10.0.436581"),
   );
+});
+test("adaptive builds stay local-only and cannot enter the remote network path", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "dgn-adaptive-network-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const exe = path.join(
+    root,
+    "MinecraftPE_Netease",
+    "3.11.0.500000",
+    "Minecraft.Windows.exe",
+  );
+  await fs.mkdir(path.dirname(exe), { recursive: true });
+  await fs.writeFile(exe, "future compatible build");
+  assert.equal((await checkEngine(exe)).profile.adaptive, true);
+  await assert.rejects(checkNetworkEngine(exe), /远程联机仍需使用已登记/);
 });
 test("CDP owner rejection happens before HTTP access", async () => {
   let fetched = false;

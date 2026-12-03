@@ -55,6 +55,8 @@ class Sessions extends EventEmitter {
     this.workers = [];
     this.selected = "";
     this.starting = false;
+    this.startQueue = Promise.resolve();
+    this.pendingStarts = [];
     this.epoch = 0;
     this.revision = 0;
     const history = new SessionHistory(
@@ -207,7 +209,8 @@ class Sessions extends EventEmitter {
       epoch: this.epoch,
       revision: this.revision,
       starting: this.starting,
-      stopping: !!this.current?.stopping,
+      stopping: this.stopping,
+      pendingStarts: this.pendingStarts.map((entry) => ({ ...entry })),
     };
   }
   publish() {
@@ -233,8 +236,8 @@ class Sessions extends EventEmitter {
   log(stream, text) {
     this.current?.log(stream, text);
   }
-  clearLogs() {
-    this.current?.clearLogs();
+  clearLogs(id) {
+    this.worker(id).clearLogs();
     this.epoch++;
     this.publish();
     return this.state();
@@ -256,12 +259,12 @@ class Sessions extends EventEmitter {
         return false;
       }
     };
-    for (const file of candidates) if (await usable(file)) return file;
     if (this.store.value.settings.GamePath) {
       if (await usable(this.store.value.settings.GamePath))
         return this.store.value.settings.GamePath;
       throw Error("全局游戏程序不存在，请在设置中重新选择");
     }
+    for (const file of candidates) if (await usable(file)) return file;
     for (const worker of this.workers.slice().reverse()) {
       const file = worker.sourceSnapshot?.config.game_executable_path;
       if (await usable(file)) return file;
@@ -289,7 +292,119 @@ class Sessions extends EventEmitter {
       return Promise.reject(Error("玩家名应为 1–32 个字符，不能包含控制字符"));
     return this.start(null, null, { userName: userName.trim() });
   }
-  async start(profileId, worldId = null, blank = null, automation = null) {
+  enqueueStart(worldId, task) {
+    if (this.closed) return Promise.reject(Error("工具箱正在关闭，不能启动游戏"));
+    const entry = { worldId, phase: "queued" };
+    this.pendingStarts.push(entry);
+    this.publish();
+    const operation = this.startQueue.then(async () => {
+      if (this.closed) throw Error("工具箱正在关闭，不能启动游戏");
+      entry.phase = "preparing";
+      this.publish();
+      return task();
+    }).finally(() => {
+      this.pendingStarts = this.pendingStarts.filter((candidate) => candidate !== entry);
+      this.publish();
+    });
+    this.startQueue = operation.catch(() => {});
+    return operation;
+  }
+  start(profileId, worldId = null, blank = null, automation = null) {
+    const task = () => this.startPrepared(profileId, worldId, blank, automation);
+    if (this.restartReservation && automation?.restartReservation === this.restartReservation)
+      return task();
+    return this.enqueueStart(worldId, task);
+  }
+  runningWorlds(excludingSessionId) {
+    return this.workers.map((w) => w.session).filter(
+      (s) => s?.running && s.worldId && s.id !== excludingSessionId,
+    );
+  }
+  assertWorldCanStart(worldId, running) {
+    if (running.some((s) => s.worldId === worldId))
+      throw Error("已有存档主机正在运行此地图，请勿重复启动同一存档");
+    if (!this.isolation && running.length)
+      throw Error("已有存档正在运行；当前启动环境未提供独立主机隔离");
+    const sharedWorld = running.find((s) => s.storageMode !== "isolated");
+    if (sharedWorld)
+      throw Error(
+        `存档“${sharedWorld.worldName || sharedWorld.worldId}”正以共享兼容模式运行，不能同时启动其他主存档。请先保存并退出该存档，再使用已适配的游戏和内置启动器重新启动；开启独立主机不会改变已经运行的会话`,
+      );
+  }
+  resolveGame(launchConfig, profile, roomGame = "") {
+    if (roomGame && (typeof roomGame !== "string" || !path.isAbsolute(roomGame)))
+      throw Error("开房游戏版本路径无效");
+    const gameSource = roomGame ? "explicit" : launchConfig.game_executable_path.trim() ? "profile" : "global";
+    const selectedGame = roomGame || launchConfig.game_executable_path.trim() || this.store.value.settings.GamePath;
+    if (!selectedGame)
+      throw Error("请先在设置中选择全局游戏程序，或在此启动配置中单独指定");
+    if (gameSource === "global" && !path.isAbsolute(selectedGame))
+      throw Error("全局游戏程序路径无效，请在设置中重新选择");
+    return {
+      gameSource,
+      config: resolvePaths({ ...launchConfig, game_executable_path: selectedGame }, profile.baseDirectory || profile.root),
+    };
+  }
+  async configureWorld(world, config, profile) {
+    const projectRoot = world.projectRoot || profile.baseDirectory || profile.root;
+    let source = world.sourcePath ? path.resolve(projectRoot, world.sourcePath) : null;
+    if (world.sourcePath === "auto") {
+      source = null;
+      try {
+        if ((await fs.stat(path.join(projectRoot, "level.dat"))).isFile()) source = projectRoot;
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+    }
+    return {
+      ...config,
+      ...world.options,
+      world_name: world.name,
+      world_folder_name: folderFor(world.id),
+      world_source_path: source,
+      auto_join_game: true,
+      reset_world: false,
+    };
+  }
+  async assessWorld(config, launcher, running) {
+    const assessment = this.isolation?.assess
+      ? await this.isolation.assess(config, launcher, this.store.value.settings.IndependentWorlds !== false)
+      : { reason: this.isolation ? null : "当前启动环境未提供独立主机隔离" };
+    if (assessment.reason && running.length)
+      throw Error("无法同时启动此主存档：" + assessment.reason + "。当前运行：" +
+        running.map((s) => s.worldName || s.worldId).join("、"));
+    await this.isolation?.validateLauncher?.(launcher);
+    return assessment;
+  }
+  async previewWorld(worldId, replacement = null) {
+    await this.store.queue;
+    await this.profiles?.queue.catch(() => {});
+    const running = this.runningWorlds(replacement?.sessionId);
+    this.assertWorldCanStart(worldId, running);
+    const world = this.worlds.find(await this.worlds.read(), null, worldId);
+    const info = await this.worlds.inspect(world);
+    if (info.deleted || world.copying || (info.present && !info.ready) || (world.linkedPath && !info.ready))
+      throw Error("存档目录不可用，请检查是否已移动或复制完成");
+    const profileId = world.profileId || world.projectId;
+    const snapshot = replacement?.snapshot || await (this.profiles
+      ? this.profiles.read(profileId)
+      : this.store.readProject(profileId));
+    if (!(replacement?.config || snapshot.config)) throw Error(snapshot.error || "存档未绑定可用的启动配置");
+    const profile = snapshot.project || this.store.project(profileId);
+    const { config, gameSource } = this.resolveGame(replacement?.config || snapshot.config, profile);
+    const engine = await this.engineInfo(config.game_executable_path);
+    const launcher = this.store.value.settings.LauncherPath || this.runtime;
+    const assessment = await this.assessWorld(await this.configureWorld(world, config, profile), launcher, running);
+    if (info.present) await assertLaunchVersion(info.path, engine.version);
+    return { worldId, gameSource, engineVersion: engine.version, mode: assessment.reason ? "shared" : "isolated", reason: assessment.reason };
+  }
+  async checkWorldAssets(worldId, mode = "strict") {
+    const assets = await this.worlds.validateAssets(worldId);
+    if (!assets.ok && mode !== "report")
+      throw Error("WORLD_ASSET_PREFLIGHT_FAILED：" + JSON.stringify(assets));
+    return { ok: assets.ok, digest: assets.digest, errorCount: assets.errors.length, errors: assets.errors.slice(0, 20), mode };
+  }
+  async startPrepared(profileId, worldId, blank, automation) {
     if (this.closed) throw Error("工具箱正在关闭，不能启动游戏");
     if (
       this.restartReservation &&
@@ -297,37 +412,17 @@ class Sessions extends EventEmitter {
     )
       throw Error("正在按最新配置重启，请等待完成");
     const quickTest = automation?.quickTest;
-    if (this.starting) throw Error("正在启动游戏，请稍后再开一个客户端");
-    if (
-      worldId &&
-      this.workers.some(
-        (w) => w.session?.running && w.session.worldId === worldId,
-      )
-    )
-      throw Error("已有存档主机正在运行此地图，请勿重复启动同一存档");
-    if (
-      worldId &&
-      !this.isolation &&
-      this.workers.some((w) => w.session?.running && w.session.worldId)
-    )
-      throw Error("已有存档正在运行；当前启动环境未提供独立主机隔离");
-    const sharedWorld = worldId && this.workers.find(
-      (w) =>
-        w.session?.running &&
-        w.session.worldId &&
-        w.session.storageMode !== "isolated",
-    );
-    if (sharedWorld)
-      throw Error(
-        `存档“${sharedWorld.session.worldName || sharedWorld.session.worldId}”正以共享兼容模式运行，不能同时启动其他主存档。请先保存并退出该存档，再使用已适配的游戏和内置启动器重新启动；开启独立主机不会改变已经运行的会话`,
-      );
+    if (worldId) this.assertWorldCanStart(worldId, this.runningWorlds());
+    let finishStart;
+    const transition = { worldId, settled: new Promise(resolve => { finishStart = resolve; }) };
+    this.startingWorld = transition;
     this.starting = true;
     this.publish();
-    let isolated,
-      adopted = false;
+    let phase = "launch.prepare", phaseStarted = Date.now(), isolated, adopted = false;
     try {
       await this.store.queue;
       await this.profiles?.queue.catch(() => {});
+      await automation?.beforeStart?.();
       const runId = crypto.randomUUID(),
         runDir = path.join(
           automation?.externalDataRoot || path.join(path.dirname(this.store.file), "runs"),
@@ -389,25 +484,8 @@ class Sessions extends EventEmitter {
         if (!snapshot.config) throw Error(snapshot.error);
         profile = this.store.project(profileId);
       }
-      const launchConfig = automation?.runtimeConfig || snapshot.config;
-      const roomGame = automation?.gameExecutablePath || "";
-      if (roomGame && (typeof roomGame !== "string" || !path.isAbsolute(roomGame)))
-        throw Error("开房游戏版本路径无效");
-      const inheritedGame =
-        !roomGame && !launchConfig.game_executable_path.trim();
-      const selectedGame = roomGame
-        ? roomGame
-        : inheritedGame
-        ? this.store.value.settings.GamePath
-        : launchConfig.game_executable_path;
-      if (!selectedGame)
-        throw Error("请先在设置中选择全局游戏程序，或在此启动配置中单独指定");
-      if (inheritedGame && !path.isAbsolute(selectedGame))
-        throw Error("全局游戏程序路径无效，请在设置中重新选择");
-      let config = resolvePaths(
-        { ...launchConfig, game_executable_path: selectedGame },
-        profile.baseDirectory || profile.root,
-      );
+      const resolved = this.resolveGame(automation?.runtimeConfig || snapshot.config, profile, automation?.gameExecutablePath);
+      let config = resolved.config;
       const launchSource = {
         mode:
           automation?.runtimeConfig || blank
@@ -425,7 +503,7 @@ class Sessions extends EventEmitter {
           : {}),
       };
       await automation?.preflight?.();
-      if (inheritedGame) {
+      if (resolved.gameSource === "global") {
         try {
           if (!(await fs.stat(config.game_executable_path)).isFile())
             throw Error("不是文件");
@@ -455,42 +533,11 @@ class Sessions extends EventEmitter {
         if (quickTest)
           await this.worlds.saveQuickTest(worldId, quickTest.modIds);
         launchActions = normalizeActions(world.actions);
-        config = {
-          ...config,
-          ...world.options,
-          world_name: world.name,
-          world_folder_name: folderFor(world.id),
-          world_source_path: world.sourcePath
-            ? path.resolve(
-                world.projectRoot || profile.baseDirectory || profile.root,
-                world.sourcePath,
-              )
-            : null,
-          auto_join_game: true,
-          reset_world: false,
-        };
-        if (world.sourcePath === "auto") {
-          const candidate = world.projectRoot || profile.baseDirectory;
-          config.world_source_path = null;
-          try {
-            if ((await fs.stat(path.join(candidate, "level.dat"))).isFile())
-              config.world_source_path = candidate;
-          } catch (e) {
-            if (e.code !== "ENOENT") throw e;
-          }
-        }
+        config = await this.configureWorld(world, config, profile);
         const launcher = this.store.value.settings.LauncherPath || this.runtime;
-        isolationAssessment = await this.isolation?.assess?.(
-          config,
-          launcher,
-          this.store.value.settings.IndependentWorlds !== false,
-        );
-        if (
-          isolationAssessment?.reason &&
-          this.workers.some((w) => w.session?.running && w.session.worldId)
-        )
-          throw Error("无法同时启动此主存档：" + isolationAssessment.reason);
+        isolationAssessment = await this.assessWorld(config, launcher, this.runningWorlds());
         await checkWorldVersion();
+        phase = "isolation.prepare"; phaseStarted = Date.now();
         isolated = await this.isolation?.prepare(
           worldId,
           config,
@@ -498,6 +545,8 @@ class Sessions extends EventEmitter {
           runDir,
           this.store.value.settings.IndependentWorlds !== false,
         );
+        phase = "launch.configure"; phaseStarted = Date.now();
+        if (isolated?.mode === "isolated") transition.actualWorldPath = isolated.actualWorld;
         if (
           (!isolated || isolated.mode === "shared") &&
           this.workers.some((w) => w.session?.running && w.session.worldId)
@@ -695,6 +744,7 @@ class Sessions extends EventEmitter {
         }
       });
       this.workers.push(worker);
+      phase = "launch.spawn"; phaseStarted = Date.now();
       await worker.start(profileId, snapshot.revision);
       adopted = true;
       Object.assign(worker.session, {
@@ -751,18 +801,31 @@ class Sessions extends EventEmitter {
       this.epoch++;
       this.publish();
       return this.state();
+    } catch (error) {
+      error.phase ??= phase;
+      error.elapsedMs ??= Date.now() - phaseStarted;
+      throw error;
     } finally {
-      if (isolated && !adopted) await isolated.stop();
-      this.starting = false;
-      this.publish();
+      try {
+        if (isolated && !adopted) await isolated.stop();
+      } finally {
+        this.starting = false;
+        this.startingWorld = null;
+        finishStart();
+        this.publish();
+      }
     }
   }
   async stop(id = this.session?.id) {
-    const worker = this.workers.find((w) => w.session?.id === id);
-    if (!worker) throw Error("请选择要停止的游戏会话");
+    const worker = this.worker(id);
     await worker.stop();
     this.publish();
     return this.state();
+  }
+  worker(id) {
+    const worker = id && this.workers.find((w) => w.session?.id === id);
+    if (!worker) throw Error("游戏会话已不存在，请重新选择");
+    return worker;
   }
   async remove(id) {
     const worker = this.workers.find((w) => w.session?.id === id);
@@ -804,6 +867,7 @@ class Sessions extends EventEmitter {
     await this.profiles?.queue.catch(() => {});
     await this.store.queue;
     await Promise.all([...this.store.projectQueues.values()]);
+    await Promise.allSettled(this.worlds.worldLocks?.values() || []);
     await this.worlds.queue.catch(() => {});
     for (const worker of this.workers) await worker.shutdown();
     await this.gameLogs?.dispose();
@@ -812,6 +876,9 @@ class Sessions extends EventEmitter {
     const worker = this.workers.find(
       (w) => w.session?.bridgeRegistrationId === game.registrationId,
     );
+    if (worker?.session.running && game.connected && worker.session.pid === game.mcdkPid &&
+        game.minecraftPid > 0 && worker.observedGame?.pid !== game.minecraftPid)
+      worker.observedGame = { registrationId: game.registrationId, pid: game.minecraftPid, observedAt: Date.now() };
     if (
       !worker ||
       !Number.isInteger(game.minecraftExitCode) ||

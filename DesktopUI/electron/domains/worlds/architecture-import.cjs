@@ -3,6 +3,7 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const { atomicWrite } = require("../../services.cjs");
 const { prepareChunker } = require("./chunker.cjs");
+const { readSchematic, writeSchematicWorld } = require("./schematic.cjs");
 const { copySnapshot, readData, writeData } = require("./terrain-storage.cjs");
 const model = require("../../../shared/terrain-model.cjs");
 const runtime = require("./terrain-runtime.cjs");
@@ -10,6 +11,11 @@ const { AUTO_IMPORT_PROFILE } = require("../../../shared/world-import-model.cjs"
 const { WorldLibrary } = require("./worlds.cjs");
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 const uuid = value => typeof value === "string" && /^[a-f0-9-]{36}$/.test(value);
+
+function checkSchematicSelection(selected, size, dimension) {
+  if (dimension !== 0 || selected.min.some((value, i) => value < 0 || selected.max[i] >= size[i]))
+    throw Error("选区必须位于建筑模板内，模板来源维度为 0");
+}
 
 class ArchitectureImport {
   constructor({ dataRoot, worlds, profiles, sessions, actions, converter = prepareChunker, protectedRoots = [], onError = () => {} }) {
@@ -136,7 +142,7 @@ class ArchitectureImport {
     if (this.job || this.disposed) throw Error("请先停止当前地形任务");
     if (this.task?.attempted && !["done", "undone"].includes(this.task.stage))
       throw Error("已有未完成写入，请先撤销或从备份恢复，不能覆盖撤销记录");
-    if (!["java", "bedrock"].includes(input.kind)) throw Error("来源类型无效");
+    if (!["java", "bedrock", "schematic"].includes(input.kind)) throw Error("来源类型无效");
     const name = String(input.name || "地形导入").trim();
     if (!name || name.length > 60 || /[\x00-\x1f]/.test(name)) throw Error("任务名称无效");
     const planning = input.planning ? model.normalizePlan(input.planning) : null;
@@ -144,19 +150,39 @@ class ArchitectureImport {
     if (!target.profileId) throw Error("目标存档需要绑定启动配置");
     if (this.sessions.workers.some(w => w.session?.running && [target.id, this.task?.sourceWorldId].includes(w.session.worldId)))
       throw Error("规划已就绪；准备来源副本前，请先保存并停止目标存档和上次来源会话。之后由向导启动来源读取，并备份、启动目标写入。");
+    const schematic = input.kind === "schematic" ? await readSchematic(input.source, input.schematicSelection) : null;
+    const schematicSize = schematic && [schematic.width, schematic.height, schematic.length];
+    if (schematic) {
+      if (input.schematicDigest && input.schematicDigest !== schematic.digest) throw Error("建筑模板已变化，请重新选择并预览");
+      if (planning) checkSchematicSelection(model.region(planning), schematicSize, planning.sourceDimension);
+      if (schematic.height > 256 || schematic.extended || !schematic.solid)
+        throw Error("模板必须包含方块，高度不超过 256 格，且使用标准数字方块 ID");
+    }
     const externalDataRoot = input.externalDataRoot ? await this.externalRoot(input.externalDataRoot) : null;
     this.task = { version: 2, id: crypto.randomUUID(), name, kind: input.kind, source: input.source, chunkerJar: input.chunkerJar || "", targetWorldId: target.id, targetName: target.name, stage: "preparing", createdAt: new Date().toISOString(), attempted: 0, ...(externalDataRoot ? { externalDataRoot } : {}) };
     this.task.planning = planning;
+    if (schematic) {
+      this.task.schematicSize = schematicSize;
+      if (schematic.entities || schematic.blockEntities)
+        this.task.warnings = [`模板含 ${schematic.entities} 个实体和 ${schematic.blockEntities} 个方块实体，本次仅转换方块和状态`];
+    }
     await fs.mkdir(this.directory(), { recursive: true });
     return this.begin("preparing", async () => {
       let source = input.source;
-      if (input.kind === "java") {
-        if (!(await fs.stat(path.join(source, "level.dat"))).isFile()) throw Error("Java 来源目录缺少 level.dat");
+      if (input.kind === "java" || schematic) {
+        if (!schematic && !(await fs.stat(path.join(source, "level.dat"))).isFile()) throw Error("Java 来源目录缺少 level.dat");
         if (!input.chunkerJar || !(await fs.stat(input.chunkerJar)).isFile()) throw Error("请先选择 Chunker CLI JAR");
         const snapshot = path.join(this.directory(), "java-source");
-        await copySnapshot(source, snapshot, () => this.check());
+        if (schematic) {
+          this.task.message = "正在准备建筑模板的转换副本";
+          await writeSchematicWorld(schematic, snapshot, () => this.check());
+        } else await copySnapshot(source, snapshot, () => this.check());
         this.task.message = "正在使用 Chunker 转换来源副本";
         const converted = await this.converter({ javaPath: snapshot, chunkerJar: input.chunkerJar, outputRoot: this.directory(), signal: this.controller.signal, onOutput: value => { this.task.message = value.slice(-600); } });
+        if (schematic) {
+          const warning = (converted.stdout + "\n" + converted.stderr).split(/\r?\n/).find(line => /missing.*mapping|unknown block/i.test(line));
+          if (warning) (this.task.warnings ||= []).push("Chunker 报告部分旧版方块或状态缺少映射，转换结果可能有缺块");
+        }
         source = converted.outputDirectory;
       }
       this.check();
@@ -238,7 +264,9 @@ class ArchitectureImport {
   async sourceSave(args) {
     await this.require(args, ["source-running", "source-ready", "interrupted"]);
     if (this.task.attempted) throw Error("已有目标写入记录，不能重新覆盖来源");
-    const selected = model.region(args), context = await this.context("source", args.sourceDimension);
+    const selected = model.region(args);
+    if (this.task.schematicSize) checkSchematicSelection(selected, this.task.schematicSize, args.sourceDimension);
+    const context = await this.context("source", args.sourceDimension);
     this.bounds(selected, context.probe);
     this.task.region = selected;
     this.task.sourceDimension = context.probe.dimension;

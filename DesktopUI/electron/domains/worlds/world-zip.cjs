@@ -78,7 +78,7 @@ async function openWorldZip(source, metadataReader = readWorldInfo) {
     lazyEntries: true,
     autoClose: false,
     validateEntrySizes: true,
-    strictFileNames: true,
+    strictFileNames: false,
   });
   let zipError, closing;
   zip.on("error", (e) => {
@@ -107,9 +107,9 @@ async function openWorldZip(source, metadataReader = readWorldInfo) {
           key = name.toLowerCase();
         const directory = i < item.parts.length || item.directory;
         const old = paths.get(key);
-        if (old && (!old.directory || !directory || old.name !== name))
+        if (old && (!old.directory || !directory || old.name !== name || (i === item.parts.length && old.explicit)))
           throw Error("ZIP 包含重复、大小写冲突或文件/目录冲突：" + name);
-        paths.set(key, { name, directory });
+        paths.set(key, { name, directory, explicit: old?.explicit || i === item.parts.length });
         if (paths.size > 250000) throw Error("ZIP 目录结构过大");
       }
       entries.push(item);

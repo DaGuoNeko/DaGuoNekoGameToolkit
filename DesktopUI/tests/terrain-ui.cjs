@@ -1,6 +1,7 @@
 const { _electron: electron } = require("playwright");
 const fs = require("node:fs/promises"), path = require("node:path"), os = require("node:os"), assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
+const nbt = require("prismarine-nbt");
 const { WorkspaceStore } = require("../electron/services.cjs");
 const { Profiles } = require("../electron/domains/profiles/profiles.cjs");
 const { WorldLibrary } = require("../electron/domains/worlds/worlds.cjs");
@@ -47,6 +48,28 @@ const { bedrockMap } = require("./fixtures/map-world.cjs");
     assert.equal(await page.getByRole("button", { name: "地形与建筑导入", exact: true }).count(), 1);
     await page.getByRole("button", { name: "地形与建筑导入", exact: true }).click();
     const panel = page.locator(".workspace-surface").filter({ has: page.getByRole("heading", { name: "地形与建筑导入", exact: true }) });
+    const schematic = path.join(root, "building.schematic");
+    await fs.writeFile(schematic, nbt.writeUncompressed(nbt.comp({
+      Width: nbt.short(2), Height: nbt.short(2), Length: nbt.short(2), Materials: nbt.string("Alpha"),
+      Blocks: nbt.byteArray([1, 0, 0, 0, 0, 0, 0, 35]), Data: nbt.byteArray([0, 0, 0, 0, 0, 0, 0, 14]),
+    }, "Schematic")));
+    await app.evaluate(({ dialog }, file) => {
+      dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [file] });
+    }, schematic);
+    await panel.getByRole("combobox", { name: "来源类型", exact: true }).click();
+    await page.getByRole("option", { name: "Schematic 建筑模板", exact: true }).click();
+    await panel.getByRole("button", { name: "选择 .schematic", exact: true }).click();
+    await panel.getByRole("img", { name: "建筑模板的 X/Z 俯视图" }).waitFor();
+    assert(await panel.locator(".terrain-schematic-map img").first().evaluate(async image => { await image.decode(); return image.naturalWidth > 0; }));
+    assert.equal(await panel.locator('input[aria-label="角点二 Y"]').inputValue(), "1");
+    assert(await panel.getByText(/2 × 2 × 2 格/).isVisible());
+    assert((await ipc("launch.state")).sessions.find(s => s.id === state.selectedSession).running);
+    assert.equal(await ipc("architecture.state"), null);
+    await fs.mkdir(testResultsRoot, { recursive: true });
+    await page.screenshot({ path: path.join(testResultsRoot, "terrain-schematic.png") });
+    await app.evaluate(({ dialog }, file) => {
+      dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [file] });
+    }, source);
     await panel.getByRole("combobox", { name: "来源类型", exact: true }).click();
     await page.getByRole("option", { name: "基岩世界 · 文件夹 / MCWORLD / ZIP", exact: true }).click();
     await panel.getByRole("button", { name: "选择文件夹", exact: true }).click();
@@ -134,7 +157,7 @@ const { bedrockMap } = require("./fixtures/map-world.cjs");
     await stage("prepared");
     assert.equal((await ipc("architecture.state")).source, worlds.location(world.id), "registered source is resolved by the main process");
     assert.deepEqual(errors, []);
-    console.log("PASS terrain UI: map entry, source rectangle, target point, planning without stopping, cancel, consent, persisted plan, source switch, backup, dimension preview, write/undo, registered source copy");
+    console.log("PASS terrain UI: schematic selection and read-only image, map entry, source rectangle, target point, planning without stopping, cancel, consent, persisted plan, source switch, backup, dimension preview, write/undo, registered source copy");
   } catch (error) {
     if (app) {
       const page = await app.firstWindow();

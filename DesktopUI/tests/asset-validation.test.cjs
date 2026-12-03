@@ -30,12 +30,15 @@ test("world asset preflight validates PNG structure, empty paths and missing ref
   await fs.writeFile(path.join(f.pack, "ui.jsonc"), `{
     "texture": "textures/ok.png",
     "missing_texture": "textures/missing.png",
+    "#armor_trim_material": "",
+    "$image_file": "textures/not_a_file.png",
     "empty_texture": ""
   }`);
   const result = await validateWorldAssets(f.root);
   assert.equal(result.ok, false);
   assert(result.errors.some(e => e.type === "missing_resource_reference"));
   assert(result.errors.some(e => e.type === "empty_resource_path"));
+  assert.equal(result.errors.length, 2);
   assert.equal(result.packs[0].pngs, 1);
 });
 test("world asset preflight rejects truncated PNGs and accepts a clean pack", async (t) => {

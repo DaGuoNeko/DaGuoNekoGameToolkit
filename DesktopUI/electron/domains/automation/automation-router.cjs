@@ -15,6 +15,7 @@ const { dimensionProbeCode, buildHeightProbeCode } = require("../worlds/terrain-
 const { sharedSources } = require("../../../shared/source-sharing.cjs");
 const { isolatedGameVersions } = require("../../host-isolation-support.cjs");
 const { runContentCommand } = require("../profiles/content-commands.cjs");
+const { captureEffect } = require("./effect-preview.cjs");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const modelTools = {
   list_content: "content.scan",
@@ -116,6 +117,8 @@ class AutomationRouter {
     onDataChanged,
     inspectWindow: windowProbe = inspectWindow,
     captureWindow,
+    renderPreview,
+    captureToolbox,
     architecture,
     worldData,
     proxy = withMcdk,
@@ -123,6 +126,7 @@ class AutomationRouter {
     modLibrary,
     contentIndex,
     studioRoot,
+    version, buildId, processStatus,
     skins,
   }) {
     Object.assign(this, {
@@ -138,6 +142,8 @@ class AutomationRouter {
       onDataChanged,
       inspectWindow: windowProbe,
       captureWindow,
+      renderPreview,
+      captureToolbox,
       architecture,
       worldData,
       proxy,
@@ -145,6 +151,7 @@ class AutomationRouter {
       modLibrary,
       contentIndex,
       studioRoot,
+      version, buildId, processStatus,
       skins,
     });
     this.instanceId = crypto.randomUUID();
@@ -153,8 +160,8 @@ class AutomationRouter {
     this.busy = new Set();
     this.captures = new Map();
     this.assertions = new AssertionTracker();
-    this.startQueue = Promise.resolve();
     this.writeQueue = Promise.resolve();
+    this.operationQueue = Promise.resolve();
   }
   worker(id) {
     const worker = this.sessions.workers.find((w) => w.session?.id === id);
@@ -254,8 +261,9 @@ class AutomationRouter {
     // Never evict launch IDs: refusing after the cap is safer than replaying an old launch.
     if (this.launches.size >= 1000)
       throw Error("本次运行的 AI 启动请求已达 1000 条上限，请先检查现有客户端");
-    const promise = this.startQueue.then(fn);
-    this.startQueue = promise.catch(() => {});
+    const independent = !!args.sessionId || ["launch_client", "launch_world", "import_world", "clone_world"].includes(name);
+    const promise = (independent ? Promise.resolve() : this.operationQueue).then(fn);
+    if (!independent) this.operationQueue = promise.catch(() => {});
     this.launches.set(args.requestId, { hash, promise });
     return promise;
   }
@@ -297,7 +305,7 @@ class AutomationRouter {
     );
     const b = match ? {...match} : null;
     if (args.generation !== undefined && b?.connectionGeneration !== args.generation)
-      throw Error("游戏会话已更新，请刷新 generation");
+      throw Object.assign(Error("游戏会话已更新，请刷新 generation"), { code: "STALE_GENERATION" });
     const state = {
       sessionId: s.id, generation: b?.connectionGeneration ?? null,
       gamePid: b?.minecraftPid || s.minecraftPid || null,
@@ -332,6 +340,7 @@ class AutomationRouter {
       } else state.assetLoadPhase = "unknown";
       if (!native.window) state.blockers.push("WINDOW_NOT_FOUND");
     } catch (error) {
+      if (error.code === "STALE_GENERATION" && args.generation !== undefined) throw error;
       state.windowError = error.message;
       state.blockers.push("WINDOW_OBSERVATION_FAILED");
     }
@@ -355,6 +364,7 @@ class AutomationRouter {
         if (!gameplayUIs.includes(state.topUI))
           state.blockers.push("GAMEPLAY_UI_UNCONFIRMED");
       } catch (error) {
+        if (error.code === "STALE_GENERATION" && args.generation !== undefined) throw error;
         state.identityError = error.message;
         state.blockers.push("GAME_PROBE_FAILED");
       }
@@ -416,30 +426,52 @@ class AutomationRouter {
     };
   }
   async call(name, args = {}) {
-    let mutating = false;
+    const started = Date.now();
+    let lockedSession, target;
     try {
       validate(name, args);
-      mutating = args.sessionId && !["list_clients", "client_logs", "client_readiness", "wait_client_ready", "list_client_assertions", "list_client_mcdk_tools"].includes(name);
+      target = {sessionId:args.sessionId, worldId:args.worldId, requestId:args.requestId};
+      const mutating = args.sessionId && !["list_clients", "client_logs", "client_readiness", "wait_client_ready", "list_client_assertions", "list_client_mcdk_tools"].includes(name);
       if (mutating && this.busy.has(args.sessionId)) throw Error("CLIENT_BUSY：此会话已有自动化操作未完成");
-      if (mutating) this.busy.add(args.sessionId);
+      if (mutating) {
+        this.busy.add(args.sessionId);
+        lockedSession = args.sessionId;
+      }
       const response = await this.dispatch(name, args);
       if (["create_project", "update_project", "import_world", "clone_world", "update_game_options"].includes(name))
         this.onDataChanged?.({method:name,projectId:args.projectId||null});
       return response;
     } catch (error) {
       error.activityLogged = true;
-      this.onError({ method: "mcp." + name, message: error.message || String(error) });
+      const code = error.code || /^([A-Z][A-Z_]+)[:：]/.exec(error.message)?.[1];
+      error.details = {...target, code, blockingPid:error.blockingPid, phase:error.phase, elapsedMs:error.elapsedMs ?? Date.now()-started};
+      const level = ["CLIENT_BUSY", "WORLD_BUSY", "WORLD_CHANGED", "STALE_GENERATION"].includes(code) ? "warning" : "error";
+      this.onError({ method: "mcp." + name, message:name === "execute_client_code" ? code || "游戏代码执行失败" : error.message || String(error),
+        ...error.details, level });
       throw error;
     }
-    finally { if (mutating) this.busy.delete(args.sessionId); }
+    finally { if (lockedSession) this.busy.delete(lockedSession); }
   }
   async dispatch(name, args) {
     switch (name) {
+      case "capture_skin_preview":
+      case "capture_model_preview":
+      case "capture_texture_preview":
+      case "capture_animation_preview":
+      case "capture_controller_preview":
+        if (!this.renderPreview) throw Error("当前实例不支持效果图，请更新工具箱并重新连接");
+        if (name === "capture_texture_preview" && !!args.modelPath !== !!args.identifier) throw Error("UV 预览须同时提供 modelPath 和 identifier");
+        return captureEffect(name, args, this, this.renderPreview);
+      case "capture_toolbox_window":
+        if (!this.captureToolbox) throw Error("当前实例不支持工具箱截图");
+        return this.captureToolbox();
       case "toolbox_status":
         return result({
-          online: true,
+          online: true, version: this.version, buildId: this.buildId,
+          ...(this.processStatus ? await this.processStatus() : {}),
           instanceId: this.instanceId,
           clients: this.clients(),
+          pendingStarts: this.sessions.pendingStarts || [],
           launchRequests: this.launches.size,
           localMultiplayer,
           capabilities: {
@@ -447,6 +479,7 @@ class AutomationRouter {
             assertionPolicy: "explicit_single_ignore",
             readiness: "layered_observation",
             capture: {backend:"windows_graphics_capture",originalResolution:true,frameTimestamp:true},
+            effectPreview: { skin:true, model:true, texture:true, animation:true, controller:true, toolboxWindow:true, gameValidated:false },
             autoJoin: !!this.joiner,
             isolatedWorldHosts:
               !!this.sessions.isolation &&
@@ -467,6 +500,10 @@ class AutomationRouter {
         });
       case "list_clients":
         return result({ clients: this.clients() });
+      case "preview_world_launch":
+        return result(await this.sessions.previewWorld(args.worldId).catch((error) => ({
+          worldId: args.worldId, mode: "blocked", reason: error.message,
+        })));
       case "list_launch_profiles":
         return result({
           profiles: this.store.value.projects.map((p) => ({
@@ -581,18 +618,15 @@ class AutomationRouter {
           if (name === "launch_world") {
             if (args.assetPreflight === "report" && args.confirmed !== true)
               throw Error("请确认仅记录资源预检后尝试启动，存档/进程保护仍然有效");
-            if (this.worlds.validateAssets) {
-              const assets = await this.worlds.validateAssets(args.worldId);
-              assetPreflight = {ok:assets.ok,digest:assets.digest,errorCount:assets.errors.length,errors:assets.errors.slice(0,20),mode:args.assetPreflight||"strict"};
-              if (!assets.ok && args.assetPreflight !== "report")
-                throw Error("WORLD_ASSET_PREFLIGHT_FAILED：" + JSON.stringify(assets));
-            }
             const world = (await this.worlds.list()).worlds.find(
               (w) => w.id === args.worldId,
             );
             if (!world?.profileId) throw Error("存档不存在或未绑定启动配置");
             state = await this.sessions.start(world.profileId, world.id, null, {
               debug: true,
+              beforeStart: async () => {
+                assetPreflight = await this.sessions.checkWorldAssets(args.worldId, args.assetPreflight);
+              },
             });
           } else {
             if (args.mode === "profile" && !args.profileId)

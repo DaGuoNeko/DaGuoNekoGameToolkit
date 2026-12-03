@@ -12,6 +12,10 @@ const operation = {
   requestId: text(),
   confirmed: { const: true },
 };
+const previewSize = { width: { type: "integer", minimum: 128, maximum: 1024 }, height: { type: "integer", minimum: 128, maximum: 1024 }, background: { enum: ["transparent", "dark", "light"] } };
+const previewView = { ...previewSize, view: { enum: ["perspective", "south", "north", "east", "west", "top", "bottom", "four"] } };
+const previewModel = { ...previewView, path: text(4096), worldId: text(), identifier: text(128), texturePath: text(4096), displaySlot: { enum: require("../../../shared/model-display.cjs").displaySlots.map(([key]) => key) } };
+const previewTime = { time: { type: "number", minimum: 0, maximum: 60 }, queries: { type: "object", additionalProperties: false, properties: Object.fromEntries(require("../../../shared/molang-context.cjs").queryFields.map(field => ["query." + field.key, field.type === "boolean" ? { enum: [0, 1] } : { type: "number", minimum: field.min, maximum: field.max }])) } };
 const terrainTask = { instanceId: text(), requestId: text(), taskId: text(), externalDataRoot: text(4096), confirmed: { const: true } };
 const terrainRegion = {
   ...terrainTask,
@@ -82,6 +86,12 @@ function tool(
   };
 }
 const tools = [
+  tool("capture_skin_preview", "截取已保存 NPC 皮肤的三维静止姿势，支持六向/透视/四视图；使用实际皮肤 PNG，无几何体时明确失败。自定义 NPC 为单贴图几何预览，不代表游戏槽位或材质已生效。", { ...previewView, id: text(160) }, ["id"], true),
+  tool("capture_model_preview", "截取已保存模型及分面贴图的效果图。texturePath 可指定默认贴图，省略时未绑定面显示无贴图材质；view=four 为顶/透视/前/右。包含来源摘要，不读取编辑器未保存草稿。", previewModel, ["path", "identifier"], true),
+  tool("capture_texture_preview", "截取已保存 PNG 的合成效果；同时提供 modelPath 和 identifier 可叠加该模型的 UV 轮廓，保留透明度。", { ...previewSize, path: text(4096), worldId: text(), modelPath: text(4096), identifier: text(128) }, ["path"], true),
+  tool("capture_animation_preview", "按指定时间截取已保存模型的动画姿势。queries 为显式模拟 Molang 查询；不播放声音、不发射粒子、不执行指令。未知查询或不支持的动画字段明确失败。", { ...previewModel, ...previewTime, animationPath: text(4096), animationId: text(128) }, ["path", "identifier", "animationPath", "animationId"], true),
+  tool("capture_controller_preview", "从初始或指定 state 按 0.05 秒固定步长模拟至 time，截取模型姿势并返回实际状态、过渡、权重和转移记录。动画来自模型同目录；最多 60 秒。只做本地模拟，不执行效果事件。", { ...previewModel, ...previewTime, controllerPath: text(4096), controllerId: text(128), state: text(32) }, ["path", "identifier", "controllerPath", "controllerId"], true),
+  tool("capture_toolbox_window", "截取当前工具箱主窗口界面，可能包含未保存草稿。不会切页或抢焦点，不包含独立原生编辑器/游戏窗口；最小化时拒绝。", {}, [], true),
   tool(
     "toolbox_status",
     "工具箱运行状态与 instanceId，返回本地联机测试指引 localMultiplayer。本地测试默认使用房主 + 多开客户端，不使用远程联机房间页面。工具箱离线时也可调用。",
@@ -89,7 +99,7 @@ const tools = [
     [],
     true,
   ),
-  tool("open_toolbox", "打开已安装的最新工具箱；不会启动游戏或关闭已有程序。"),
+  tool("open_toolbox", "显示并还原唯一的前台工具箱。没有实例时打开已登记的工具箱；不会启动游戏。"),
   tool(
     "list_clients",
     "列出本工具箱拥有的所有客户端及能力。后续操作必须指定 sessionId；generation 变化后先重新确认目标。",
@@ -311,6 +321,7 @@ const tools = [
   tool("validate_world_assets", "启动前扫描指定存档的 PNG 结构、JSON/JSONC 空资源路径和可解析资源引用；不会启动游戏或修改文件。", {worldId:text()}, ["worldId"], true),
   tool("inspect_world_packs", "只读浏览存档内置模组、清单启用状态及 UUID/版本/依赖静态诊断，不代表游戏实际加载成功。编辑和重绑在工具箱存档模组窗口确认。", {worldId:text()}, ["worldId"], true),
   tool("clone_world", "复制已登记且停止的存档为独立数据副本，自动创建干净配置；外部模组源码不会被复制。", {...operation,worldId:text(),name:text(80),profileId:text()}, ["instanceId","requestId","confirmed","worldId","name"]),
+  tool("preview_world_launch", "只读检查存档的有效启动版本、版本来源和主机模式。实际启动仍核对存档占用、配置和资源。", {worldId:text()}, ["worldId"], true),
   tool("probe_dimension_runtime", "读取游戏当前或指定维度的实际运行边界。GetChunkMinPos/GetChunkMaxPos 绑定玩家所在维度，并返回候选 Y 的方块读取；指定 dimension 时会尝试传送并在结束时恢复原维度和位置。", {
     ...target, instanceId: text(), requestId: text(), confirmed: { const: true }, dimension: dimensionId,
     candidateY: { type: "array", maxItems: 32, items: { type: "integer", minimum: -4096, maximum: 4096 } },
@@ -319,8 +330,8 @@ const tools = [
     ...target, instanceId: text(), requestId: text(), confirmed: { const: true }, dimension: dimensionId,
     candidateY: { type: "array", minItems: 1, maxItems: 16, items: { type: "integer", minimum: -4096, maximum: 4096 } },
   }, ["sessionId", "generation", "instanceId", "requestId", "confirmed", "dimension", "candidateY"], false),
-  tool("terrain_prepare", "建立架构导入任务并准备 Java/基岩来源副本；可用 externalDataRoot 将任务快照、运行目录和日志放到用户指定的独立临时目录。不会修改原来源。", {
-    instanceId: text(), requestId: text(), confirmed: { const: true }, kind: { enum: ["java", "bedrock"] }, name: text(60), source: text(4096), targetWorldId: text(), chunkerJar: text(4096), externalDataRoot: text(4096),
+  tool("terrain_prepare", "建立地形导入任务并准备 Java、基岩或旧版 Alpha .schematic 来源副本。Java 和 schematic 需要 Chunker CLI JAR；schematic 的来源坐标从 0,0,0 开始，维度为 0。可用 externalDataRoot 指定独立任务目录。", {
+    instanceId: text(), requestId: text(), confirmed: { const: true }, kind: { enum: ["java", "bedrock", "schematic"] }, name: text(60), source: text(4096), targetWorldId: text(), chunkerJar: text(4096), externalDataRoot: text(4096),
   }, ["instanceId", "requestId", "confirmed", "kind", "name", "source", "targetWorldId"]),
   tool("terrain_capture_source", "在来源会话的实际 sourceDimension 读取指定区域，持久化快照和写入前数据，供后续预览和导入使用。", terrainRegion, ["instanceId", "requestId", "taskId", "confirmed", "sourceDimension", "x1", "y1", "z1", "x2", "y2", "z2"]),
   tool("terrain_preview", "在目标会话的实际 targetDimension 生成导入预览，支持目标坐标或 offset、覆盖/保留和是否导入空气；未确认前不写入目标。", terrainPlacement, ["instanceId", "requestId", "taskId", "confirmed", "targetDimension", "policy", "includeAir"]),

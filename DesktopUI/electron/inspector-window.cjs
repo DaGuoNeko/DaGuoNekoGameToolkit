@@ -170,10 +170,8 @@ class InspectorWindow {
   }
   async create(sender, args) {
     if (this.open) {
-      if (!process.env.DGN_GAME_HEADLESS) {
-        this.window.show();
-        this.window.focus();
-      }
+      this.window.show();
+      this.window.focus();
       return this.state(sender);
     }
     if (sender !== this.main) throw Error("只能从工具箱展开调试窗口");
@@ -236,7 +234,7 @@ class InspectorWindow {
       }
     });
     child.once("ready-to-show", () => {
-      if (!process.env.DGN_GAME_HEADLESS) child.show();
+      child.show();
     });
     this.announce();
     try {

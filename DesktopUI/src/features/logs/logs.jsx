@@ -86,7 +86,7 @@ export function LogsPage({ receive, stop, busy, report }) {
     fullHistory ||
     level === "errors" ||
     level === "important";
-  const sourceContext = useMemo(() => ({ historyId: useArchive ? archiveId : historyId, channel, level }), [useArchive, archiveId, historyId, channel, level]);
+  const sourceContext = useMemo(() => ({ historyId: useArchive ? archiveId : historyId, sessionId: state.session?.id, channel, level }), [useArchive, archiveId, historyId, state.session?.id, channel, level]);
   const baseKey = JSON.stringify([
     archiveId,
     channel,
@@ -258,7 +258,7 @@ export function LogsPage({ receive, stop, busy, report }) {
   }
   async function exportLog() {
     try {
-      if (await api("logs.export", { id: historyId || undefined, channel }))
+      if (await api("logs.export", { id: historyId || undefined, sessionId: state.session?.id, channel }))
         setNotice("日志已导出");
     } catch (error) {
       report(error);
@@ -700,7 +700,7 @@ export function LogsPage({ receive, stop, busy, report }) {
                 {channel === "game" ? "打开调试日志归档目录" : "打开日志目录"}
               </Button>
               {channel === "game" && !historyId && (
-                <Button onClick={() => api("logs.gameFolder").catch(report)}>
+                <Button onClick={() => api("logs.gameFolder", { sessionId: state.session?.id }).catch(report)}>
                   打开游戏原始日志目录
                 </Button>
               )}
@@ -755,7 +755,7 @@ export function LogsPage({ receive, stop, busy, report }) {
             <Button
               disabled={useArchive || !!switching}
               onClick={() =>
-                api("logs.clear", { channel, level })
+                api("logs.clear", { channel, level, sessionId: state.session?.id })
                   .then((value) =>
                     channel === "game" ? receiveGame(value) : receive(value),
                   )

@@ -132,7 +132,6 @@ function App() {
   };
   const openWorld = (worldId, tab = "overview") => { setWorldOpenRequest({ worldId, tab, id: crypto.randomUUID() }); go("launch"); };
   const [advanced, setAdvanced] = useState(false),
-    [runtime, setRuntime] = useState(""),
     [version, setVersion] = useState("");
   const runtimeState = useRuntimeState();
   const session = runtimeState.session;
@@ -245,7 +244,6 @@ function App() {
       .then((value) => {
         setSettings(value.settings);
         setProjects(value.projects);
-        setRuntime(value.runtime);
         setVersion(value.version);
         setSettingsWarning(value.warning || "");
         receive(value);
@@ -387,17 +385,21 @@ function App() {
     }
   }
   async function startTarget(profileId, worldId = null) {
-    const action = async () => {
-      setBusy("正在启动游戏…");
+    const action = async (reportOnly = false) => {
       try {
         if (gameOptionsDirty) await saveGameOptionsDraft();
         if (snapshot?.project.id === profileId && dirty) await saveConfig();
-        receive(await api("launch.start", { profileId, worldId }));
+        receive(await api("launch.start", { profileId, worldId, ...(reportOnly ? { assetPreflight: "report", confirmed: true } : {}) }));
         go(worldId ? "launch" : "logs");
       } catch (error) {
-        report(error);
-      } finally {
-        setBusy("");
+        if (!reportOnly && error.message.includes("WORLD_ASSET_PREFLIGHT_FAILED：")) {
+          const assets = JSON.parse(error.message.split("WORLD_ASSET_PREFLIGHT_FAILED：")[1]);
+          setConfirm({
+            title: "仍要尝试启动此存档？",
+            detail: `资源预检发现 ${assets.errors.length} 项问题。继续会记录问题并尝试启动，存档锁和版本检查仍会执行。`,
+            action: () => action(true),
+          });
+        } else report(error);
       }
     };
     if ((snapshot?.project.id === profileId && dirty) || gameOptionsDirty)
@@ -468,14 +470,15 @@ function App() {
       typeof id === "string"
         ? runtimeState.sessions.find((s) => s.id === id)
         : session;
+    if (!target) return report(Error("请选择要停止的游戏会话"));
     setConfirm({
-      title: "停止当前会话？",
+      title: `停止“${target.worldName || target.profileName || target.userName || "当前会话"}”？`,
       detail:
         "这会结束本次启动的游戏及启动器，请先在游戏内保存进度。不会结束其他独立启动的游戏。",
       action: async () => {
         setBusy("正在停止…");
         try {
-          receive(await api("launch.stop", { sessionId: target?.id }));
+          receive(await api("launch.stop", { sessionId: target.id }));
         } finally {
           setBusy("");
         }
@@ -496,8 +499,9 @@ function App() {
     || "页面";
   const workspace = workspaceFor(page);
   const runningSessions = runtimeState.sessions?.filter((item) => item.running).length || 0;
-  const activityPending = runtimeState.starting || runtimeState.stopping;
-  const activityLabel = runtimeState.starting ? "正在启动…"
+  const pendingStarts = runtimeState.pendingStarts?.length || 0;
+  const activityPending = pendingStarts || runtimeState.starting || runtimeState.stopping;
+  const activityLabel = pendingStarts > 1 ? `启动中 · ${pendingStarts - 1} 个排队` : pendingStarts || runtimeState.starting ? "正在启动…"
     : runtimeState.stopping ? "正在停止…"
       : runningSessions ? `${runningSessions} 个会话运行中` : "就绪";
   return (
@@ -626,7 +630,8 @@ function App() {
                 projectId={snapshot?.project.id}
                 profiles={projects}
                 runtimeState={runtimeState}
-                busy={!!busy || runtimeState.starting}
+                busy={!!busy}
+                launchSettingsKey={JSON.stringify([settings.GamePath, settings.LauncherPath, settings.IndependentWorlds])}
                 onConfigure={() => go("config")}
                 onProfiles={setProjects}
                 importDraft={worldImportDraft}
@@ -772,6 +777,8 @@ function App() {
                       saveSettings({ GamePath: value }).catch(report)
                     }
                     report={report}
+                    independentWorlds={settings.IndependentWorlds !== false}
+                    customLauncher={!!settings.LauncherPath}
                   />
                   {settings.GamePath && (
                     <Button
@@ -788,7 +795,7 @@ function App() {
                 </Section>
                 <Section
                   title="存档主机"
-                  description="独立主机可同时运行不同存档，需要内置 MCDK 和已验证隔离能力的游戏构建；当前支持 3.10.0.436581、3.10.0.448891，详见上方版本能力表。其他构建使用兼容单主机模式，修改只影响后续启动。"
+                  description="独立主机可同时运行不同存档。要求内置 MCDK 和上方能力表中已验证的游戏构建。"
                 >
                   <label className="check-row">
                     <input
@@ -817,8 +824,22 @@ function App() {
                     启用独立主机
                   </label>
                   <p className="muted">
-                    每个存档使用独立的游戏设置与模组运行目录；存档本身保留原位置。同一存档不可同时打开。若启动环境不支持隔离，可关闭此选项使用兼容模式。更改在下一次启动时生效。
+                    每张存档使用独立的游戏设置和模组运行目录。同一物理存档只允许一个主机。更改只影响后续启动。
                   </p>
+                </Section>
+                <Section title="启动器">
+                  <p className="muted">{settings.LauncherPath ? "当前使用自定义启动器，存档将使用兼容单主机模式。" : "当前使用内置 MCDK v1.6.1，可运行已验证构建的独立主机。"}</p>
+                  <PathField
+                    label="自定义 mcdk.exe（可选）"
+                    kind="executable"
+                    value={settings.LauncherPath}
+                    onChange={(value) => saveSettings({ LauncherPath: value }).catch(report)}
+                  />
+                  {settings.LauncherPath && (
+                    <Button onClick={() => saveSettings({ LauncherPath: "" }).catch(report)}>
+                      使用内置启动器
+                    </Button>
+                  )}
                 </Section>
                 </SettingsGroup>
                 <SettingsGroup id="window">
@@ -904,28 +925,6 @@ function App() {
                   save={saveSettings}
                   report={report}
                 />
-                </SettingsGroup>
-                <SettingsGroup id="launcher">
-                <Section title="启动器">
-                  <p className="muted break-all">内置 MCDK v1.6.1：{runtime}</p>
-                  <PathField
-                    label="自定义 mcdk.exe（可选）"
-                    kind="executable"
-                    value={settings.LauncherPath}
-                    onChange={(value) =>
-                      saveSettings({ LauncherPath: value }).catch(report)
-                    }
-                  />
-                  {settings.LauncherPath && (
-                    <Button
-                      onClick={() =>
-                        saveSettings({ LauncherPath: "" }).catch(report)
-                      }
-                    >
-                      使用内置启动器
-                    </Button>
-                  )}
-                </Section>
                 </SettingsGroup>
                 </SettingsWorkspace>
               </>

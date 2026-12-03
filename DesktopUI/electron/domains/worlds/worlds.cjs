@@ -2,7 +2,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { atomicWrite, validateConfig } = require("../../services.cjs");
-const { LIBRARY_NAME, ID, managedId, folderFor } = require("./world-path.cjs");
+const { LIBRARY_NAME, ID, managedId, folderFor, overlappingPaths } = require("./world-path.cjs");
 const { loadWorldInfo } = require("./world-info.cjs");
 const { openWorldZip } = require("./world-zip.cjs");
 const {
@@ -71,9 +71,11 @@ class WorldLibrary {
     this.file = path.join(this.root, "worlds.json");
     this.queue = Promise.resolve();
     this.worldLocks = new Map();
+    this.importSources = new Set();
     this.appDataOverride = options.appDataOverride || null;
     this.busy = options.busy || (() => false);
     this.mutationGuard = options.mutationGuard;
+    this.reserveWorld = options.reserveWorld;
     this.createImportProfile = options.createImportProfile;
     this.profiles = options.profiles;
     this.profileInUse = options.profileInUse;
@@ -287,9 +289,17 @@ class WorldLibrary {
         "检测到游戏仍在运行，请保存并退出游戏后再复制、删除、清空回收站或恢复存档",
       );
   }
-  async mutable(ids) {
-    if (this.mutationGuard) await this.mutationGuard(ids);
+  async mutable(ids, resource) {
+    if (this.mutationGuard) await this.mutationGuard(ids, resource);
     else await this.idle(true);
+  }
+  async reserveOfflineWorld(source, ids, resource) {
+    if (!this.reserveWorld) {
+      await this.idle(true);
+      return null;
+    }
+    await this.mutable(ids, resource && { ...resource, reserving: true });
+    return this.reserveWorld(source);
   }
   async noLinks(root) {
     await this.safeDirectory(root);
@@ -437,7 +447,7 @@ class WorldLibrary {
   }
   recycle(projectId, id, confirmed, options = {}) {
     if (options.parallel) return this.recycleParallel(projectId, id, confirmed);
-    return this.run(async () => {
+    return this.withWorldLock(id, () => this.run(async () => {
       if (confirmed !== true) throw Error("请先确认删除存档");
       await this.mutable([id]);
       const data = await this.read(),
@@ -474,11 +484,11 @@ class WorldLibrary {
       }
       await this.syncProfiles(data);
       return true;
-    });
+    }));
   }
   restore(projectId, id, options = {}) {
     if (options.parallel) return this.restoreParallel(projectId, id);
-    return this.run(async () => {
+    return this.withWorldLock(id, () => this.run(async () => {
       await this.mutable([id]);
       const data = await this.read(),
         w = this.find(
@@ -515,7 +525,7 @@ class WorldLibrary {
       }
       await this.syncProfiles(data);
       return true;
-    });
+    }));
   }
   async recycleParallel(projectId, id, confirmed) {
     return this.withWorldLock(id, async () => {
@@ -832,24 +842,33 @@ class WorldLibrary {
       );
     });
   }
-  syncPackVersions(id, confirmed, expectedRevision) {
+  editOfflinePacks(id, expectedRevision, edit) {
     return this.run(async () => {
-      if (confirmed !== true) throw Error("请先确认同步地图模组清单版本");
-      await this.idle(true);
       const data = await this.read(),
         w = this.find(data, null, id),
         info = await this.inspect(w);
       if (!info.ready || info.deleted || w.copying)
         throw Error("内置模组对应的存档不可用");
-      await this.noLinks(info.path);
-      const plan = w.embeddedPacks || (await inspectWorldPacks(info.path));
-      if (!plan) return { changed: false, updated: 0, issues: [] };
-      if (!expectedRevision || await packRevision(info.path, plan) !== expectedRevision) throw Error("模组文件已变化，请重新检查后再确认");
-      return syncWorldPackVersions(info.path, plan, async (next) => {
-        w.embeddedPacks = next;
-        await this.write(data);
-      }, () => this.idle(true));
+      const lease = await this.reserveOfflineWorld(info.path, [id]);
+      try {
+        await this.noLinks(info.path);
+        const plan = w.embeddedPacks || (await inspectWorldPacks(info.path));
+        if (plan && (!expectedRevision || await packRevision(info.path, plan) !== expectedRevision))
+          throw Error("模组文件已变化，请重新检查后再确认");
+        return await edit(info.path, plan, async (next) => {
+          w.embeddedPacks = next;
+          await this.write(data);
+        }, () => this.reserveWorld ? this.mutable([id]) : this.idle(true));
+      } finally {
+        await lease?.stop();
+      }
     });
+  }
+  async syncPackVersions(id, confirmed, expectedRevision) {
+    if (confirmed !== true) throw Error("请先确认同步地图模组清单版本");
+    return this.editOfflinePacks(id, expectedRevision, (source, plan, commit, guard) =>
+      plan ? syncWorldPackVersions(source, plan, commit, guard) : { changed: false, updated: 0, issues: [] },
+    );
   }
   inspectPackHealth(id) {
     return this.run(async () => {
@@ -862,42 +881,18 @@ class WorldLibrary {
         worldId: id, path: info.path, linked: !!w.linkedPath };
     });
   }
-  rebindPackUuids(id, packId, confirmed, expectedRevision) {
-    return this.run(async () => {
-      if (confirmed !== true) throw Error("请先确认重绑存档模组 UUID");
-      await this.idle(true);
-      const data = await this.read(),
-        w = this.find(data, null, id),
-        info = await this.inspect(w);
-      if (!info.ready || info.deleted || w.copying)
-        throw Error("内置模组对应的存档不可用");
-      await this.noLinks(info.path);
-      const plan = w.embeddedPacks || (await inspectWorldPacks(info.path));
+  async rebindPackUuids(id, packId, confirmed, expectedRevision) {
+    if (confirmed !== true) throw Error("请先确认重绑存档模组 UUID");
+    return this.editOfflinePacks(id, expectedRevision, (source, plan, commit, guard) => {
       if (!plan) throw Error("存档没有可重绑的内置模组");
-      if (!expectedRevision || await packRevision(info.path, plan) !== expectedRevision) throw Error("模组文件已变化，请重新检查后再确认");
-      return rewriteWorldPackUuids(info.path, plan, packId, async (next) => {
-        w.embeddedPacks = next;
-        await this.write(data);
-      }, () => this.idle(true));
+      return rewriteWorldPackUuids(source, plan, packId, commit, guard);
     });
   }
-  editPack(id, packId, values, confirmed, expectedRevision) {
-    return this.run(async () => {
-      if (confirmed !== true) throw Error("请先确认修改存档模组");
-      await this.idle(true);
-      const data = await this.read(),
-        w = this.find(data, null, id),
-        info = await this.inspect(w);
-      if (!info.ready || info.deleted || w.copying)
-        throw Error("内置模组对应的存档不可用");
-      await this.noLinks(info.path);
-      const plan = w.embeddedPacks || (await inspectWorldPacks(info.path));
+  async editPack(id, packId, values, confirmed, expectedRevision) {
+    if (confirmed !== true) throw Error("请先确认修改存档模组");
+    return this.editOfflinePacks(id, expectedRevision, (source, plan, commit, guard) => {
       if (!plan) throw Error("存档没有可编辑的内置模组");
-      if (!expectedRevision || await packRevision(info.path, plan) !== expectedRevision) throw Error("模组文件已变化，请重新检查后再确认");
-      return editWorldPack(info.path, plan, packId, values || {}, async (next) => {
-        w.embeddedPacks = next;
-        await this.write(data);
-      }, () => this.idle(true));
+      return editWorldPack(source, plan, packId, values || {}, commit, guard);
     });
   }
   async inspectSource(source) {
@@ -921,10 +916,7 @@ class WorldLibrary {
     return { worldId:id, worldName:w.name, path:info.path, ...assets };
   }
   importWorld(profileId, name, source, mode = "copy", sourceWorldId, options = {}) {
-    if (options.parallel && !sourceWorldId)
-      return this.importWorldParallel(profileId, name, source, mode, options.onProgress);
-    return this.run(async () => {
-      await this.idle(true);
+    const run = async () => {
       if (sourceWorldId) {
         const original = this.find(await this.read(), null, sourceWorldId);
         const info = await this.inspect(original);
@@ -932,145 +924,13 @@ class WorldLibrary {
         source = info.path;
         mode = "copy";
       }
-      if (!["copy", "linked"].includes(mode)) throw Error("无效的存档导入方式");
-      const automatic = profileId === AUTO_IMPORT_PROFILE;
-      const profile = automatic ? null : this.store.project(profileId);
-      if (automatic && !this.createImportProfile)
-        throw Error("自动匹配配置不可用，请重新打开工具箱");
-      if (typeof source !== "string" || !path.isAbsolute(source))
-        throw Error("请选择存档文件夹或 ZIP");
-      source = path.resolve(source);
-      const fromLibrary = path.relative(
-          this.root.toLowerCase(),
-          source.toLowerCase(),
-        ),
-        toLibrary = path.relative(
-          source.toLowerCase(),
-          this.root.toLowerCase(),
-        );
-      const within = (relative) =>
-        !path.isAbsolute(relative) &&
-        relative !== ".." &&
-        !relative.startsWith(".." + path.sep);
-      if (!sourceWorldId && (within(fromLibrary) || within(toLibrary)))
-        throw Error("导入源不能是存档库、库内内容或存档库的上级目录");
-      const sourceStat = await stat(source);
-      if (
-        !sourceStat ||
-        sourceStat.isSymbolicLink() ||
-        !same(await fs.realpath(source), source)
-      )
-        throw Error("导入源不存在或被目录链接重定向");
-      let archive, registered, createdProfile;
-      try {
-        let metadata;
-        if (mode === "linked" && !sourceStat.isDirectory())
-          throw Error("直接使用原目录仅支持文件夹，ZIP 请先解压或选择复制导入");
-        if (sourceStat.isFile() && /\.(?:zip|mcworld)$/i.test(source)) {
-          archive = await openWorldZip(source);
-          metadata = archive.metadata;
-        } else if (sourceStat.isDirectory()) {
-          await this.safeDirectory(source);
-          await this.noLinks(source);
-          if (!(await stat(path.join(source, "level.dat")))?.isFile())
-            throw Error("目录中缺少 level.dat");
-          metadata = await loadWorldInfo(path.join(source, "level.dat"));
-        } else throw Error("只支持存档文件夹、ZIP 或 MCWORLD 文件");
-        const data = await this.read(true),
-          id = "w_" + crypto.randomUUID().replaceAll("-", "");
-        if (
-          mode === "linked" &&
-          data.worlds.some((item) => {
-            if (!item.linkedPath) return false;
-            return (
-              within(
-                path.relative(
-                  item.linkedPath.toLowerCase(),
-                  source.toLowerCase(),
-                ),
-              ) ||
-              within(
-                path.relative(
-                  source.toLowerCase(),
-                  item.linkedPath.toLowerCase(),
-                ),
-              )
-            );
-          })
-        )
-          throw Error(
-            "该原目录或其上下级目录已经登记，请使用已有卡片或先移除回收站中的登记",
-          );
-        const linkedPlan =
-          mode === "linked" ? await inspectWorldPacks(source) : null;
-        const w = {
-          id,
-          name: title(name),
-          projectId: profileId,
-          profileId,
-          projectRoot: profile ? profile.baseDirectory || profile.root : "",
-          createdAt: new Date().toISOString(),
-          ...metadata,
-          ...(mode === "linked" ? { linkedPath: source } : {}),
-          copying: true,
-        };
-        data.worlds.push(w);
-        await this.write(data);
-        registered = w.name;
-        if (mode === "linked") {
-          if (linkedPlan) w.embeddedPacks = linkedPlan;
-        } else if (archive) {
-          await archive.extract(this.location(id), (dir) =>
-            this.safeDirectory(dir),
-          );
-          await archive.close();
-          archive = null;
-        } else
-          await fs.cp(source, this.location(id), {
-            recursive: true,
-            dereference: false,
-            errorOnExist: true,
-            force: false,
-            preserveTimestamps: true,
-            filter: async (file) => {
-              const s = await fs.lstat(file);
-              if (s.isSymbolicLink() || (!s.isDirectory() && !s.isFile()))
-                throw Error("存档含链接或非普通文件，已停止复制");
-              if (s.isDirectory()) await this.safeDirectory(file);
-              return true;
-            },
-          });
-        const importedPath = w.linkedPath || this.location(id);
-        await this.noLinks(importedPath);
-        const embedded = await inspectWorldPacks(importedPath);
-        if (embedded) w.embeddedPacks = embedded;
-        await this.idle(true);
-        // Create only after the copied save and pack list have been validated.
-        // A failed copy never creates an unrelated empty configuration.
-        if (automatic) {
-          createdProfile = await this.createImportProfile(w.name, w.id);
-          const selected = this.store.project(createdProfile.project.id);
-          w.profileId = selected.id;
-          w.projectId = selected.id;
-          w.projectRoot = selected.baseDirectory || selected.root;
-        }
-        delete w.copying;
-        await this.write(data);
-        return w;
-      } catch (e) {
-        if (registered)
-          throw Error(
-            `导入“${registered}”未完成，已保留未完成卡片，可移入回收站后重试：${e.message}${createdProfile ? "；已创建启动配置“" + createdProfile.project.name + "”，可在启动配置页查看" : ""}`,
-          );
-        throw e;
-      } finally {
-        if (archive) await archive.close();
-      }
-    });
+      return this.importWorldParallel(profileId, name, source, mode, options.onProgress, sourceWorldId);
+    };
+    return sourceWorldId ? this.withWorldLock(sourceWorldId, run) : run();
   }
-  async importWorldParallel(profileId, name, source, mode = "copy", onProgress = () => {}) {
+  async importWorldParallel(profileId, name, source, mode, onProgress = () => {}, sourceWorldId) {
     onProgress({ message: "正在检查导入来源", completed: null, total: null });
-    await this.idle(true);
+    if (!this.reserveWorld) await this.idle(true);
     const automatic = profileId === AUTO_IMPORT_PROFILE,
       profile = automatic ? null : this.store.project(profileId);
     if (automatic && !this.createImportProfile)
@@ -1078,10 +938,7 @@ class WorldLibrary {
     if (typeof source !== "string" || !path.isAbsolute(source))
       throw Error("请选择存档文件夹或 ZIP");
     source = path.resolve(source);
-    const fromLibrary = path.relative(this.root.toLowerCase(), source.toLowerCase()),
-      toLibrary = path.relative(source.toLowerCase(), this.root.toLowerCase()),
-      within = relative => !path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path.sep);
-    if (within(fromLibrary) || within(toLibrary))
+    if (!sourceWorldId && overlappingPaths(this.root, source))
       throw Error("导入源不能是存档库、库内内容或存档库的上级目录");
     const sourceStat = await stat(source);
     if (!sourceStat || sourceStat.isSymbolicLink() || (await fs.realpath(source)).toLowerCase() !== source.toLowerCase())
@@ -1089,15 +946,27 @@ class WorldLibrary {
     if (mode === "linked" && !sourceStat.isDirectory())
       throw Error("直接使用原目录仅支持文件夹，ZIP 请先解压或选择复制导入");
     if (!["copy", "linked"].includes(mode)) throw Error("无效的存档导入方式");
-    let archive, registered = false, createdProfile;
+    let archive, registered = false, createdProfile, lease;
     const id = "w_" + crypto.randomUUID().replaceAll("-", "");
+    const ids = sourceWorldId ? [sourceWorldId] : [];
+    const resource = { operation: sourceWorldId ? "clone" : "import", source, target: this.location(id), worldId: id };
     return this.withWorldLock(id, async () => {
+      if (sourceStat.isDirectory()) {
+        if ([...this.importSources].some(other => overlappingPaths(other, source)))
+          throw Object.assign(Error("来源与正在导入的目录重叠"), {code:"WORLD_BUSY"});
+        this.importSources.add(source);
+      }
       try {
       let metadata;
       if (sourceStat.isFile() && /\.(?:zip|mcworld)$/i.test(source)) {
         archive = await openWorldZip(source);
         metadata = archive.metadata;
       } else if (sourceStat.isDirectory()) {
+        if (this.reserveWorld) {
+          lease = await this.reserveOfflineWorld(source, ids, resource);
+          resource.lease = lease;
+          await this.mutable(ids, resource);
+        }
         await this.safeDirectory(source);
         await this.noLinks(source);
         if (!(await stat(path.join(source, "level.dat")))?.isFile()) throw Error("目录中缺少 level.dat");
@@ -1111,15 +980,12 @@ class WorldLibrary {
         ...(mode === "linked" ? { linkedPath: source } : {}), copying: true,
       };
       await this.commit(data => {
-        if (mode === "linked" && data.worlds.some(item => {
-          if (!item.linkedPath) return false;
-          const current = path.relative(item.linkedPath.toLowerCase(), source.toLowerCase()), existing = path.relative(source.toLowerCase(), item.linkedPath.toLowerCase());
-          return (within(current) || within(existing));
-        })) throw Error("该原目录或其上下级目录已经登记，请使用已有卡片或先移除回收站中的登记");
+        if (sourceStat.isDirectory() && data.worlds.some(item => item.linkedPath &&
+          overlappingPaths(item.linkedPath, source) && (mode === "linked" || !same(item.linkedPath, source)))) throw Error("该原目录或其上下级目录已经登记，请使用已有卡片或先移除回收站中的登记");
         data.worlds.push(w);
-        registered = true;
         return w;
       });
+      registered = true;
       onProgress({ message: "正在复制存档文件", completed: null, total: null });
       if (mode === "linked") {
         onProgress({ message: "正在登记原目录", completed: 1, total: 1 });
@@ -1131,6 +997,7 @@ class WorldLibrary {
         await fs.cp(source, this.location(id), {
           recursive: true, dereference: false, errorOnExist: true, force: false, preserveTimestamps: true,
           filter: async file => {
+            if (lease && same(file, path.join(source, "db/LOCK"))) return false;
             const item = await fs.lstat(file);
             if (item.isSymbolicLink() || (!item.isDirectory() && !item.isFile())) throw Error("存档含链接或非普通文件，已停止复制");
             if (item.isDirectory()) await this.safeDirectory(file);
@@ -1142,6 +1009,8 @@ class WorldLibrary {
       onProgress({ message: "正在校验导入结果", completed: null, total: null });
       await this.noLinks(importedPath);
       const embedded = linkedPlan || await inspectWorldPacks(importedPath);
+      if (!this.reserveWorld) await this.idle(true);
+      else if (lease) await this.mutable(ids, resource);
       if (automatic) createdProfile = await this.createImportProfile(w.name, w.id);
       await this.commit(data => {
         const current = this.find(data, null, id);
@@ -1161,7 +1030,12 @@ class WorldLibrary {
       if (registered) throw Error(`导入“${name}”未完成，已保留未完成卡片，可移入回收站后重试：${error.message}`);
       throw error;
       } finally {
-        if (archive) await archive.close();
+        try {
+          if (archive) await archive.close();
+        } finally {
+          try { await lease?.stop(); }
+          finally { if (sourceStat.isDirectory()) this.importSources.delete(source); }
+        }
       }
     });
   }

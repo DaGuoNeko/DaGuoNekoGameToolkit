@@ -14,12 +14,15 @@ const oldHash =
   "489a164d5f37048fcebf941bfefba4a50ee0dabfbb7f2f2169c09600b2a4579c";
 const newHash =
   "248421df4f3eb4fe1a232887385e0adebca2d545d5958d728b18585658c339d5";
+const latestHash =
+  "d6f90e5de02931ebd7150c7c0aca1fd296670b1e276207fd6976a0d71fd38787";
 const legacyHash =
   "9be281dbe08bc591336680d5a50f94d87f3c57ee75b3afcb3cabdf03347e0269";
 test("isolated engine support keeps exact build hashes and excludes join-only/unknown builds", () => {
-  assert.deepEqual(isolatedGameVersions, ["3.10.0.436581", "3.10.0.448891"]);
+  assert.deepEqual(isolatedGameVersions, ["3.10.0.436581", "3.10.0.448891", "3.10.0.467018"]);
   assert.equal(isolatedEngineVersion(oldHash), "3.10.0.436581");
   assert.equal(isolatedEngineVersion(newHash), "3.10.0.448891");
+  assert.equal(isolatedEngineVersion(latestHash), "3.10.0.467018");
   assert.equal(isolatedEngineVersion(legacyHash), null);
   assert.equal(isolatedEngineVersion("0".repeat(64)), null);
 });
@@ -131,6 +134,8 @@ function pendingHost({
     },
     publish() {},
     starting: false,
+    startQueue: Promise.resolve(),
+    pendingStarts: [],
   });
   return { manager, prepared: () => prepared };
 }

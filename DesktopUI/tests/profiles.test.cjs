@@ -217,7 +217,7 @@ test("blank clients use only player identity and a matching executable, with no 
   assert.equal((await profiles.read(id)).raw, original.raw);
 });
 
-test("blank executable selection works without profiles and prioritizes the running world version", async (t) => {
+test("blank executable selection prioritizes the default and can fall back to the running host without profiles", async (t) => {
   const { root, store, profiles, worlds } = await setup(t);
   const host = path.join(root, "Host.exe"),
     fallback = path.join(root, "Fallback.exe");
@@ -237,9 +237,10 @@ test("blank executable selection works without profiles and prioritizes the runn
     session: { running: true, worldId: "world" },
     sourceSnapshot: { config: { game_executable_path: host } },
   });
+  assert.equal(await manager.blankGame(), fallback);
+  await store.updateSettings({ GamePath: "" });
   assert.equal(await manager.blankGame(), host);
   manager.workers = [];
-  await store.updateSettings({ GamePath: "" });
   manager.discover = async () => ({ games: [] });
   await assert.rejects(manager.startBlank("Nobody"), /没有找到游戏程序/);
   assert.equal(manager.starting, false);

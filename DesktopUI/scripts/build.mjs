@@ -69,6 +69,13 @@ await build({
 });
 await copyFile("electron/preload.cjs", "dist/preload.cjs");
 await build({
+  entryPoints: ["src/features/mods/effect-preview.jsx"], bundle: true, minify: true,
+  outfile: "dist/effect-preview.js", platform: "browser", mainFields: ["module", "main"],
+  target: "chrome142", jsx: "automatic", define: { "process.env.NODE_ENV": '"production"' },
+});
+await copyFile("src/features/mods/effect-preview.html", "dist/effect-preview.html");
+await copyFile("electron/effect-preview-preload.cjs", "dist/effect-preview-preload.cjs");
+await build({
   entryPoints: ["electron/isolation-worker.cjs"],
   bundle: true,
   outfile: "dist/isolation-worker.cjs",

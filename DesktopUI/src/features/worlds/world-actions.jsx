@@ -515,7 +515,7 @@ export function WorldDashboard({
           {mode === "overview" && profile && onEditProfile && <Button icon="launch-profile" title={"编辑绑定配置：" + profile.name} onClick={onEditProfile} disabled={busy}>编辑绑定启动配置</Button>}
           <small className="muted">
             {session?.running
-              ? `${session.storageMode === "isolated" ? "独立主机" : "兼容主机"} · 房主 ${session.userName || "—"} · 启动器 PID ${session.pid}`
+              ? `${session.storageMode === "isolated" ? "独立主机" : "兼容主机"} · ${session.engineVersion || "未登记构建"} · 房主 ${session.userName || "—"} · 启动器 PID ${session.pid}`
               : "可在启动前设置自动操作和自定义按钮"}
           </small>
           {session?.running && session.storageMode !== "isolated" && session.isolationReason && (
@@ -618,6 +618,12 @@ export function WorldDashboard({
             </ul>
           </div>
         )}
+      {session?.running && session.sourceRoots?.length > 0 && (
+        <details className="world-hint">
+          <summary>本次启动使用的模组源码（{session.sourceRoots.length}）</summary>
+          <ul>{session.sourceRoots.map((root, index) => <li key={index}>{root}</li>)}</ul>
+        </details>
+      )}
       {mode !== "overview" && <>
       {mode !== "settings" && <>
       <div className="action-section-title">

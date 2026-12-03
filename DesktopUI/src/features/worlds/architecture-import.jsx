@@ -14,6 +14,7 @@ export function ArchitectureImport({ worldId: initialWorldId, worlds = [], sourc
   const [worldId, setWorldId] = useState(initialWorldId || "");
   const [task, setTask] = useState(null), [loaded, setLoaded] = useState(false);
   const [draft, setDraft] = useState({ kind: "java", source: "", chunkerJar: "", name: "地形导入" });
+  const [schematic, setSchematic] = useState(null);
   const [values, setValues] = useState(defaults), [policy, setPolicy] = useState("overwrite"), [includeAir, setIncludeAir] = useState(false);
   const [position, setPosition] = useState(null), [working, setWorking] = useState(false), [error, setError] = useState("");
   const [editing, setEditing] = useState(!!sourceSelection), [confirm, setConfirm] = useState(null);
@@ -82,6 +83,16 @@ export function ArchitectureImport({ worldId: initialWorldId, worlds = [], sourc
   const pick = async (key, archive = false) => {
     setWorking(true); setError("");
     try {
+      if (key === "source" && draft.kind === "schematic") {
+        const value = await call("pick-schematic");
+        if (!value) return;
+        setSchematic(value);
+        setDraft(old => ({ ...old, source: value.source, sourceWorldId: "", schematicDigest: value.digest }));
+        const [x, y, z] = value.size;
+        setValues(old => ({ ...old, x1: 0, y1: 0, z1: 0, x2: x - 1, y2: y - 1, z2: z - 1 }));
+        setSourceDimension(0);
+        return;
+      }
       const value = key === "chunkerJar" ? await call("pick-chunker") : await window.toolkit.call("worlds.pick-import", { kind: archive ? "zip" : "folder" });
       if (value) setDraft(old => ({ ...old, [key]: value, ...(key === "source" ? { sourceWorldId: "" } : {}) }));
     } catch (e) { setError(e.message); }
@@ -97,6 +108,15 @@ export function ArchitectureImport({ worldId: initialWorldId, worlds = [], sourc
   };
   const coordinates = (keys, title) => <fieldset className="terrain-coordinates"><legend>{title}</legend>{keys.map((key, i) => <Field label={["X", "Y", "Z"][i]} key={key}><input aria-label={title + " " + ["X", "Y", "Z"][i]} type="number" step="1" value={values[key]} disabled={busy} onChange={e => setValues(old => ({ ...old, [key]: e.target.value }))} /></Field>)}</fieldset>;
   const params = { ...Object.fromEntries(Object.entries(values).filter(([k]) => k in defaults).map(([k, v]) => [k, number(v)])), sourceDimension: number(sourceDimension), targetDimension: number(targetDimension) };
+  const template = draft.kind === "schematic";
+  const templateIssue = schematic && (schematic.size[1] > 256 ? "模板高度超过 256 格" : schematic.extended ? "模板含当前转换器不支持的扩展方块 ID" : !schematic.solid ? "模板没有方块" : "");
+  const nextSource = () => {
+    try {
+      const selection = region(params);
+      if (template && selection.min.some((value, i) => value < 0 || selection.max[i] >= schematic.size[i])) throw Error("选区超出建筑模板");
+      setError(""); setPlanStep(1);
+    } catch (e) { setError(e.message); }
+  };
   const dimensionField = which => <Field label={which === "source" ? "来源维度 ID" : "目标维度 ID"} hint="主世界 0 · 下界 1 · 末地 2；自定义维度可填写 ID，执行前需在游戏中进入该维度。"><input type="number" step="1" disabled={busy} value={which === "source" ? sourceDimension : targetDimension} onChange={e => which === "source" ? setSourceDimension(e.target.value) : setTargetDimension(e.target.value)} /></Field>;
   const requestPreparation = () => {
     try {
@@ -146,15 +166,24 @@ export function ArchitectureImport({ worldId: initialWorldId, worlds = [], sourc
       {task && !own && <Button disabled={busy} onClick={() => { setWorldId(task.targetWorldId); setEditing(false); }}>继续已有导入任务</Button>}
       {planning && planStep === 0 && <section className="terrain-card">
         <div className="terrain-heading"><h3>选择来源</h3><span className="terrain-tag">保留原地图</span></div>
-        <Field label="来源类型"><Select disabled={busy} value={draft.kind} onChange={kind => setDraft(old => ({ ...old, kind, source: "", sourceWorldId: "" }))} options={[{ value: "java", label: "Java 世界 · 通过 Chunker 转换" }, { value: "bedrock", label: "基岩世界 · 文件夹 / MCWORLD / ZIP" }]} /></Field>
-        <div className="terrain-file"><input aria-label="来源世界路径" readOnly value={draft.source} placeholder="选择包含 level.dat 的世界目录" /><Button disabled={busy} icon="folder" onClick={() => pick("source")}>选择文件夹</Button>{draft.kind === "bedrock" && <Button disabled={busy} onClick={() => pick("source", true)}>选择压缩包</Button>}</div>
-        {draft.kind === "java" && <><div className="terrain-file"><input aria-label="Chunker JAR 路径" readOnly value={draft.chunkerJar} placeholder="首次使用：选择 Chunker CLI JAR" /><Button disabled={busy} onClick={() => pick("chunkerJar")}>选择 Chunker</Button><Button icon="external" onClick={() => window.toolkit.call("web.open", { kind: "chunker" }).catch(e => setError(e.message))}>官方获取</Button></div><p className="terrain-help">需要 Java 17+ 和 Chunker CLI。转换在工具箱副本中执行，输出为基岩 1.20.80；不转换 Java 模组及世界生成规则。</p></>}
+        <Field label="来源类型"><Select disabled={busy} value={draft.kind} onChange={kind => { setSchematic(null); setDraft(old => ({ ...old, kind, source: "", sourceWorldId: "", schematicDigest: "" })); }} options={[{ value: "java", label: "Java 世界 · 通过 Chunker 转换" }, { value: "bedrock", label: "基岩世界 · 文件夹 / MCWORLD / ZIP" }, { value: "schematic", label: "Schematic 建筑模板" }]} /></Field>
+        <div className="terrain-file"><input aria-label="来源世界路径" readOnly value={draft.source} placeholder={template ? "选择旧版 Alpha .schematic" : "选择包含 level.dat 的世界目录"} /><Button disabled={busy} icon="folder" onClick={() => pick("source")}>{template ? "选择 .schematic" : "选择文件夹"}</Button>{draft.kind === "bedrock" && <Button disabled={busy} onClick={() => pick("source", true)}>选择压缩包</Button>}</div>
+        {template && schematic && <figure className="terrain-schematic">
+          <figcaption><strong>建筑俯视预览</strong><span>{schematic.size.join(" × ")} 格 · {fmt(schematic.solid)} 个非空气方块</span></figcaption>
+          {schematic.tiles.length > 0 && <div className="terrain-schematic-map" role="img" aria-label="建筑模板的 X/Z 俯视图" style={{ aspectRatio: schematic.width / schematic.length, width: `min(100%, ${320 * schematic.width / schematic.length}px)` }}>
+            {schematic.tiles.map(tile => <img alt="" key={tile.x + "," + tile.z} src={tile.image} style={{ left: `${tile.x / schematic.width * 100}%`, top: `${tile.z / schematic.length * 100}%`, width: `${tile.size / schematic.width * 100}%` }} />)}
+          </div>}
+          <p className="terrain-help">北向上 · 预览使用近似材质颜色 · 原点为模板最小角。</p>
+          {(schematic.entities > 0 || schematic.blockEntities > 0) && <p className="terrain-help">模板含 {fmt(schematic.entities)} 个实体和 {fmt(schematic.blockEntities)} 个方块实体。导入保留可转换的方块与状态，实体及其数据会跳过。</p>}
+          {templateIssue && <ErrorBox>{templateIssue}</ErrorBox>}
+        </figure>}
+        {(draft.kind === "java" || template) && <><div className="terrain-file"><input aria-label="Chunker JAR 路径" readOnly value={draft.chunkerJar} placeholder="首次使用：选择 Chunker CLI JAR" /><Button disabled={busy} onClick={() => pick("chunkerJar")}>选择 Chunker</Button><Button icon="external" onClick={() => window.toolkit.call("web.open", { kind: "chunker" }).catch(e => setError(e.message))}>官方获取</Button></div><p className="terrain-help">{template ? "预览可直接查看。导入使用 Java 17+ 和 Chunker CLI 在任务目录转换模板，选区越大，读取和写入耗时越长。" : "需要 Java 17+ 和 Chunker CLI。转换在工具箱副本中执行，输出为基岩 1.20.80；不转换 Java 模组及世界生成规则。"}</p></>}
         <Field label="任务名称"><input disabled={busy} value={draft.name} maxLength={60} onChange={e => setDraft(old => ({ ...old, name: e.target.value }))} /></Field>
-        <Button icon="image" disabled={busy || !draft.source || ![0, 1, 2].includes(number(sourceDimension))} onClick={() => setPicker("source")}>在来源地图框选区域</Button>
-        <p className="terrain-help">框选带入 X/Z；请补充最低和最高 Y。地下结构和空气也会包含在这个三维范围内。</p>
+        {template ? <p className="terrain-help">默认选择整个模板。大型建筑可修改角点，分区导入。</p> : <><Button icon="image" disabled={busy || !draft.source || ![0, 1, 2].includes(number(sourceDimension))} onClick={() => setPicker("source")}>在来源地图框选区域</Button>
+        <p className="terrain-help">框选带入 X/Z；请补充最低和最高 Y。地下结构和空气也会包含在这个三维范围内。</p></>}
         {coordinates(["x1", "y1", "z1"], "角点一")}{coordinates(["x2", "y2", "z2"], "角点二")}
-        {dimensionField("source")}
-        <Button primary disabled={!loaded || busy || !draft.source || (draft.kind === "java" && !draft.chunkerJar)} onClick={() => { try { region(params); setError(""); setPlanStep(1); } catch (e) { setError(e.message); } }}>下一步：目标与落点</Button>
+        {!template && dimensionField("source")}
+        <Button primary disabled={!loaded || busy || !draft.source || ((draft.kind === "java" || template) && !draft.chunkerJar) || (template && (!schematic || !!templateIssue))} onClick={nextSource}>下一步：目标与落点</Button>
       </section>}
       {planning && planStep === 1 && <section className="terrain-card">
         <div className="terrain-heading"><h3>选择接收地形的存档</h3><span className="terrain-tag">尚未写入</span></div>
@@ -169,9 +198,9 @@ export function ArchitectureImport({ worldId: initialWorldId, worlds = [], sourc
       {own && !editing && sourceStep && !targetStep && <section className="terrain-card">
         <div className="terrain-heading"><h3>圈定要搬运的区域</h3><span className="terrain-tag">包含两个角点</span></div>
         <p className="terrain-help">现在启动的是来源副本，用来读取完整地形。进入来源维度后读取已规划的选区；目标存档暂时保持停止。</p>
-        <div className="terrain-actions"><Button disabled={busy} onClick={() => run("start-source")}>启动来源世界</Button><Button disabled={busy || !task.sourceSessionId} onClick={() => readPosition("source", 1)}>玩家位置 → 角点一</Button><Button disabled={busy || !task.sourceSessionId} onClick={() => readPosition("source", 2)}>玩家位置 → 角点二</Button></div>
+        <div className="terrain-actions"><Button disabled={busy} onClick={() => run("start-source")}>启动来源世界</Button>{!task.schematicSize && <><Button disabled={busy || !task.sourceSessionId} onClick={() => readPosition("source", 1)}>玩家位置 → 角点一</Button><Button disabled={busy || !task.sourceSessionId} onClick={() => readPosition("source", 2)}>玩家位置 → 角点二</Button></>}</div>
         {coordinates(["x1", "y1", "z1"], "角点一")}{coordinates(["x2", "y2", "z2"], "角点二")}
-        {dimensionField("source")}
+        {!task.schematicSize && dimensionField("source")}
         <Button primary disabled={busy || !task.sourceSessionId} onClick={() => run("save-source", params)}>读取选区地形</Button>
       </section>}
       {own && !editing && targetStep && <section className="terrain-card">
@@ -189,6 +218,7 @@ export function ArchitectureImport({ worldId: initialWorldId, worlds = [], sourc
         {task.plan?.manifest && <div className="terrain-preview"><div className="terrain-heading"><strong>维度 {task.plan.dimension} · 导入预览</strong><span>{task.plan.options.origin.join(", ")}</span></div><div className="terrain-counts">{[["changed", "将修改"], ["kept", "保留目标"], ["air", "跳过空气"], ["identical", "已相同"]].map(([key, label]) => <div key={key}><strong>{fmt(task.plan.counts[key])}</strong><span>{label}</span></div>)}</div><p className="terrain-help">导入前已保存完整目标副本。写入时再次比较方块，预览后发生的编辑不会被直接覆盖。</p><Button primary disabled={busy || task.stage !== "preview-ready" || !previewMatches} onClick={() => setConfirm("paste")}>确认导入 {fmt(task.plan.counts.changed)} 格</Button>{!previewMatches && <p className="terrain-help">位置或策略已改变，请重新生成预览。</p>}</div>}
       </section>}
       {position?.dimension != null && <p className="terrain-location"><Icon name="gamepad" size={16} />当前读取：维度 {position.dimension} · {position.position.join(", ")} · 高度 {position.min[1]}～{position.max[1]}</p>}
+      {own && task.kind === "schematic" && Array.from(new Set(task.warnings), warning => <p className="terrain-alert" key={warning}>{warning}</p>)}
       {own && <section className="terrain-status" role="status"><div className="terrain-heading"><strong>{labels[task.stage] || task.stage}</strong><span>{percent == null ? "" : percent + "%"}</span></div>{task.busy && <progress max="100" {...(percent != null ? { value: percent } : {})} aria-label="地形任务进度" />}{task.busy && <p>{task.stage === "preparing" ? task.message : `${fmt(progress?.completed)} / ${fmt(progress?.total)}`}</p>}<div className="terrain-actions">{task.busy && <Button onClick={() => run("stop")}>停止任务</Button>}<Button disabled={busy} onClick={() => run("folder")}>打开备份与任务目录</Button>{task.attempted > 0 && <Button disabled={busy} onClick={() => setConfirm("revoke")}>撤销本次导入</Button>}{!task.busy && (!task.attempted || task.stage === "done") && <Button onClick={() => setEditing(!editing)}>{editing ? "返回当前任务" : "新建导入任务"}</Button>}</div><ErrorBox>{task.error}</ErrorBox></section>}
       <p className="terrain-help">此功能迁移地形方块、状态和可读取的方块实体；不迁移动物、玩家、群系、结构生成规则或模组脚本。目标自定义维度及模组方块需由目标存档自身提供。</p>
       <ErrorBox>{error}</ErrorBox>

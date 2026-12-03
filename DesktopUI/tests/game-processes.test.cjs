@@ -138,10 +138,14 @@ test(
     );
     assert(own);
     assert.equal(own.path.toLowerCase(), process.execPath.toLowerCase());
+    assert.equal(own.parentPid, process.ppid);
+    assert(own.createdMs > 0 && own.createdMs <= Date.now());
     assert.deepEqual(Object.keys(own).sort(), [
+      "createdMs",
       "currentSid",
       "name",
       "ownerSid",
+      "parentPid",
       "path",
       "pid",
     ]);

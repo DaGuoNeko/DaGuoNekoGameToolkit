@@ -47,14 +47,13 @@ const { testResultsRoot } = require("./fixtures/artifacts.cjs");
     );
     const a = await worlds.create(p.project.id, { name: "World A" }),
       b = await worlds.create(p.project.id, { name: "World B" });
-    if (process.env.DGN_TEST_RELOAD_SOURCES)
-      for (const w of [a, b]) {
+    for (const w of process.env.DGN_TEST_RELOAD_SOURCES ? [a, b] : [b]) {
         await fs.mkdir(worlds.location(w.id), { recursive: true });
         await fs.writeFile(
           path.join(worlds.location(w.id), "level.dat"),
-          "fixture",
+          require("./fixtures/zip.cjs").levelData(w.name),
         );
-      }
+    }
     const orphan = await worlds.create(p.project.id, {
       name: "Missing profile",
     });
@@ -413,6 +412,10 @@ const { testResultsRoot } = require("./fixtures/artifacts.cjs");
       }
     }, a.id);
     assert.match(denied, /正在运行/);
+    await card("World B").getByRole("button", { name: "复制存档", exact: true }).click();
+    await page.getByRole("dialog").getByRole("button", { name: "创建副本", exact: true }).click();
+    await card("World B（副本）").waitFor();
+    assert.equal(await card("World A").getAttribute("data-state"), "running");
     await card("World B")
       .getByRole("button", { name: "删除存档", exact: true })
       .click();

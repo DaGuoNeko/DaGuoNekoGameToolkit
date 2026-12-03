@@ -15,7 +15,7 @@ async function pipe(name, output, sockets) {
   });
   return server;
 }
-async function reserveIsolation(runtime, lockName, worldLock) {
+async function reserveIsolation(runtime, lockName, worldLock, { holdWorldLock = false } = {}) {
   const entry = path.join(__dirname, "isolation-worker.cjs");
   const helper = process.versions.electron
     ? require("electron").utilityProcess.fork(entry, [], {
@@ -67,7 +67,7 @@ async function reserveIsolation(runtime, lockName, worldLock) {
   helper.on("message", (message) => {
     if (message.type === "reserved") {
       clearTimeout(deadline);
-      reserve.resolve();
+      reserve.resolve(message.worldLockHeld === true);
     } else if (message.type === "ready") {
       child.pid = message.pid;
       startup.resolve(child);
@@ -96,11 +96,13 @@ async function reserveIsolation(runtime, lockName, worldLock) {
     }
   };
   helper.once("spawn", () =>
-    send({ type: "init", runtime, lockName, worldLock, ownerPid: process.pid }),
+    send({ type: "init", runtime, lockName, worldLock, holdWorldLock, ownerPid: process.pid }),
   );
-  await reserved;
+  const worldLockHeld = await reserved;
   return {
     helperPid: helper.pid,
+    get active() { return !ended; },
+    get worldLockHeld() { return !ended && worldLockHeld; },
     abort: () => helper.kill(),
     stop,
     async spawn(exe, options) {

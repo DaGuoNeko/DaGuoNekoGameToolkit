@@ -1,6 +1,7 @@
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
+const { defaultRoot, findForeground } = require("./foreground-instance.cjs");
 const { Server } = require("@modelcontextprotocol/sdk/server/index.js");
 const {
   StdioServerTransport,
@@ -20,8 +21,8 @@ const root =
   rootArg >= 0
     ? process.argv[rootArg + 1]
     : process.env.DGN_GAME_DATA_DIR ||
-      path.join(process.env.LOCALAPPDATA, "DaGuoNeko_GameToolkit");
-async function connection() {
+      defaultRoot();
+async function connection(root) {
   const raw = await fs.readFile(path.join(root, "mcp/connection.json"), "utf8");
   if (raw.length > 4096) throw Error("工具箱连接文件无效");
   const c = JSON.parse(raw);
@@ -36,8 +37,9 @@ async function connection() {
     throw Error("工具箱连接文件无效");
   return c;
 }
-async function forward(name, args) {
-  const c = await connection();
+async function forward(owner, name, args) {
+  const c = await connection(owner.dataRoot);
+  if (c.instanceId !== owner.instanceId) throw Error("工具箱前台已切换，请重新确认目标");
   if (name === "launch_joined_client" && !(c.apiVersion >= 3))
     throw Error(
       "当前运行的旧工具箱尚未接入原生 OreUI 联机，请保存游戏后切换到新版工具箱",
@@ -60,63 +62,45 @@ async function forward(name, args) {
     chunks.push(chunk);
   }
   const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  if (!response.ok) throw Error(body.error || `工具箱 HTTP ${response.status}`);
+  if (!response.ok) throw Object.assign(Error(body.error || `工具箱 HTTP ${response.status}`), {details:body.details});
   return body;
 }
+async function launchRegistered() {
+  const config = JSON.parse(await fs.readFile(path.join(root, "mcp/app.json"), "utf8"));
+  if (!path.isAbsolute(config.executable) || !Array.isArray(config.args) ||
+      config.args.some(x => typeof x !== "string"))
+    throw Error("请先手动打开新版工具箱一次，登记启动路径");
+  const env = { ...process.env };
+  delete env.ELECTRON_RUN_AS_NODE;
+  delete env.DGN_GAME_HEADLESS;
+  if (path.resolve(root).toLowerCase() === path.resolve(defaultRoot()).toLowerCase())
+    delete env.DGN_GAME_DATA_DIR;
+  else env.DGN_GAME_DATA_DIR = root;
+  const child = spawn(config.executable, config.args, { detached: true, stdio: "ignore", shell: false, env });
+  await new Promise((resolve, reject) => { child.once("spawn", resolve); child.once("error", reject); });
+  child.unref();
+}
+
 let opening;
-async function openToolbox() {
-  try {
-    return await forward("toolbox_status", {});
-  } catch {}
-  if (!opening)
-    opening = (async () => {
-      const config = JSON.parse(
-        await fs.readFile(path.join(root, "mcp/app.json"), "utf8"),
-      );
-      if (
-        !path.isAbsolute(config.executable) ||
-        !Array.isArray(config.args) ||
-        config.args.some((x) => typeof x !== "string")
-      )
-        throw Error("请先手动打开新版工具箱一次，登记启动路径");
-      await fs.access(config.executable);
-      const env = { ...process.env };
-      delete env.ELECTRON_RUN_AS_NODE;
-      if (
-        path.resolve(root).toLowerCase() !==
-        path
-          .resolve(process.env.LOCALAPPDATA, "DaGuoNeko_GameToolkit")
-          .toLowerCase()
-      )
-        env.DGN_GAME_DATA_DIR = root;
-      else delete env.DGN_GAME_DATA_DIR;
-      const child = spawn(config.executable, config.args, {
-        detached: true,
-        windowsHide: true,
-        stdio: "ignore",
-        shell: false,
-        env,
-      });
-      await new Promise((resolve, reject) => {
-        child.once("spawn", resolve);
-        child.once("error", reject);
-      });
-      child.unref();
-      for (let i = 0; i < 40; i++) {
-        await new Promise((r) => setTimeout(r, 250));
-        try {
-          return await forward("toolbox_status", {});
-        } catch {}
-      }
-      return result({
-        online: false,
-        message:
-          "已请求打开工具箱；请检查窗口。若旧版本仍在运行或 AI MCP 已关闭，请在工具箱设置中开启后重试状态查询；不要重复启动游戏。",
-      });
-    })().finally(() => {
-      opening = null;
-    });
-  return opening;
+async function foreground(show) {
+  let owner = await findForeground(defaultRoot(), show);
+  if (!owner) {
+    opening ??= launchRegistered().then(() => waitForWindow()).finally(() => { opening = null; });
+    owner = await opening;
+  } else if (owner.state === "starting") owner = await waitForWindow();
+  if (owner.state === "closing") throw Error("工具箱正在关闭，请等待退出后重新查询状态");
+  if (owner.state === "disabled") throw Error("前台工具箱已打开；AI MCP 已关闭，请在设置中开启");
+  return owner;
+}
+
+async function waitForWindow() {
+  const deadline = Date.now() + 15000;
+  do {
+    await new Promise(resolve => setTimeout(resolve, 150));
+    const owner = await findForeground(defaultRoot());
+    if (owner && owner.state !== "starting") return owner;
+  } while (Date.now() < deadline);
+  throw Error("前台工具箱尚未就绪；请检查窗口及已登记的版本");
 }
 const server = new Server(
   { name: "daguoneko-toolbox", version: "0.1.0" },
@@ -134,23 +118,23 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: args = {} } = request.params;
   try {
     validate(name, args);
-    if (name === "open_toolbox") return await openToolbox();
-    if (name === "toolbox_status") {
-      try {
-        return await forward(name, args);
-      } catch (error) {
-        return result({
-          online: false,
-          message:
-            "工具箱未连接，请先 open_toolbox，或在新版工具箱设置中开启 AI MCP。",
-          detail: error.code || error.message,
-        });
-      }
+    let owner;
+    try {
+      owner = await foreground(name === "open_toolbox");
+    } catch (error) {
+      if (name === "toolbox_status" || name === "open_toolbox")
+        return result({ online: false, message: error.message });
+      throw error;
     }
-    return await forward(name, args);
+    // 显式绑定测试数据的写入不能转投另一个工作区。
+    if (name !== "open_toolbox" && path.resolve(root).toLowerCase() !== path.resolve(defaultRoot()).toLowerCase() &&
+        path.resolve(root).toLowerCase() !== owner.dataRoot.toLowerCase())
+      throw Error("已有前台工具箱正在使用另一个数据目录；本次请求未执行");
+    return await forward(owner, name === "open_toolbox" ? "toolbox_status" : name, args);
   } catch (error) {
     return {
       isError: true,
+      ...(error.details ? {structuredContent:{details:error.details}} : {}),
       content: [
         {
           type: "text",

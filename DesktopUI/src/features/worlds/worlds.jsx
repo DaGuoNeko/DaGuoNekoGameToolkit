@@ -49,6 +49,7 @@ export function WorldHome({
   profiles,
   runtimeState,
   busy,
+  launchSettingsKey,
   onConfigure,
   onAddProfile,
   onProfiles,
@@ -117,7 +118,6 @@ export function WorldHome({
     );
   }
   const ticket = useRef(0);
-  const running = runtimeState.sessions?.some((s) => s.running);
   const refresh = async () => {
     const t = ++ticket.current;
     try {
@@ -155,7 +155,7 @@ export function WorldHome({
             ? worlds.filter((item) => item.deleted)
             : [],
     });
-    setName(w?.name || (kind === "import" ? "导入的存档" : "新的存档"));
+    setName(kind === "clone" ? w.name.slice(0, 76) + "（副本）" : w?.name || (kind === "import" ? "导入的存档" : "新的存档"));
     setProfileId(
       kind === "import"
         ? AUTO_IMPORT_PROFILE
@@ -175,8 +175,7 @@ export function WorldHome({
     const file = files[0];
     if (!file.directory && !/\.(zip|mcworld)$/i.test(file.path))
       throw Error("只支持存档文件夹或 ZIP");
-    if (busy || working || running)
-      throw Error("请先保存并退出游戏，再导入存档");
+    if (busy || working) throw Error("正在处理存档，请稍后再导入");
     if (show) open("import");
     setSource(file.path);
     setSourceDirectory(file.directory);
@@ -237,6 +236,7 @@ export function WorldHome({
           ...(background ? { background: true } : {}),
         });
       }
+      if (kind === "clone") await call("worlds.clone", { worldId: w.id, name, confirmed: true });
       if (kind === "delete")
         await call("worlds.recycle", { worldId: w.id, confirmed: true, background });
       if (kind === "restore") await call("worlds.restore", { worldId: w.id, background });
@@ -280,6 +280,35 @@ export function WorldHome({
   const externalWorlds = trash ? [] : (studio?.worlds || []).filter((item) => !registeredWorlds.has(studioKey(item.directory)) && item.name.toLowerCase().includes(query.toLowerCase()));
   const focused = worlds.find((w) => w.id === focusId && !w.deleted);
   const focusedSession = runtimeState.sessions?.find(s => s.running && s.worldId === focused?.id);
+  const [launchPreviews, setLaunchPreviews] = useState({});
+  const previewIds = (focused ? [focused] : items).filter(w => !w.deleted && !w.copying && !w.error && w.profileId).map(w => w.id).join(",");
+  const currentHosts = (runtimeState.sessions || []).filter(s => s.running && s.worldId).map(s => s.id).join(",");
+  useEffect(() => {
+    let current = true;
+    setLaunchPreviews({});
+    const ids = previewIds ? previewIds.split(",") : [];
+    async function inspect() {
+      for (let i = 0; current && i < ids.length; i += 30) {
+        const batch = await call("launch.preview-worlds", { worldIds: ids.slice(i, i + 30) });
+        if (current) setLaunchPreviews(previous => ({ ...previous, ...Object.fromEntries(batch.map(value => [value.worldId, value])) }));
+      }
+    }
+    inspect().catch(e => { if (current) setError(e.message); });
+    return () => { current = false; };
+  }, [previewIds, currentHosts, launchSettingsKey, worlds, profiles]);
+  const pending = id => runtimeState.pendingStarts?.find(s => s.worldId === id);
+  const launchState = (world, active) => {
+    const queued = pending(world.id);
+    if (queued) return queued.phase === "queued" ? "排队启动" : "正在准备启动";
+    if (active) return active.storageMode === "isolated" ? "独立主机运行中" : "兼容主机运行中";
+    const plan = launchPreviews[world.id];
+    if (!plan) return "";
+    if (plan.mode === "blocked") return plan.reason;
+    const version = plan.engineVersion || "未登记构建";
+    const source = plan.gameSource === "global" ? "默认游戏程序" : "启动配置";
+    const mode = plan.mode === "isolated" ? "将以独立主机启动" : plan.reason || "将以兼容主机启动";
+    return `${mode} · ${source} · ${version}`;
+  };
   const joinDialog = joinTarget && (
     <LocalJoinDialog
       initialHostId={joinTarget.hostSessionId}
@@ -296,7 +325,7 @@ export function WorldHome({
       onClose={() => setQuickWorld(null)}
       onStart={async (args) => {
         await onQuickStart(args);
-        setFocusId(quickWorld.id);
+        openWorkspace(quickWorld);
         setQuickWorld(null);
         await refresh();
       }}
@@ -306,8 +335,8 @@ export function WorldHome({
   if (focusId && !loaded) return <Empty title="正在读取存档工作区">正在恢复上次浏览位置。</Empty>;
   const workspace = focused && (
       <>
-        <WorldWorkspace key={focused.id} world={focused} worlds={worlds} request={workspaceRequest} initialTab={initialTab} running={!!runtimeState.starting || !!runtimeState.stopping || !!runtimeState.sessions?.some(s => s.running)} onChanged={refresh} onActivity={onActivity} onBrowseContent={onBrowseContent}
-          primaryAction={<Button primary disabled={busy || !focusedSession && (!profiles.some(p => p.id === focused.profileId) || !!focused.error || focused.copying)} onClick={() => focusedSession ? onRuntime(focusedSession.id) : onStart(focused.profileId, focused.id)}>{focusedSession ? "查看会话控制台" : "启动此存档"}</Button>}
+        <WorldWorkspace key={focused.id} world={focused} worlds={worlds} request={workspaceRequest} initialTab={initialTab} running={!!focusedSession || !!pending(focused.id) || !!runtimeState.sessions?.some(s => s.running && s.storageMode !== "isolated")} onChanged={refresh} onActivity={onActivity} onBrowseContent={onBrowseContent}
+          primaryAction={<Button primary title={launchState(focused, focusedSession)} disabled={busy || !!pending(focused.id) || !focusedSession && (!profiles.some(p => p.id === focused.profileId) || !!focused.error || focused.copying)} onClick={() => focusedSession ? onRuntime(focusedSession.id) : onStart(focused.profileId, focused.id)}>{focusedSession ? "查看会话控制台" : "启动此存档"}</Button>}
           actions={<WorldDashboard mode="settings" world={focused} profiles={profiles} runtimeState={runtimeState} busy={busy} onBack={() => openWorkspace(focused)} onStart={onStart} onStop={onStop} onSettings={() => open("edit", focused)} onLogs={onLogs} onPacks={() => openWorkspace(focused, "packs")} onMapPreview={() => openWorkspace(focused, "map")} onQuickTest={() => setQuickWorld(focused)} onJoinClient={hostSessionId => setJoinTarget({ hostSessionId })} />}
           onBack={() => setFocusId("")} onImport={() => { setFocusId(""); open("import"); }} onSettings={() => open("edit", focused)} overview={
         <WorldDashboard
@@ -341,7 +370,7 @@ export function WorldHome({
       className="world-library world-home"
       onFiles={importFiles}
       report={(e) => setError(e.message)}
-      disabled={busy || working || running}
+      disabled={busy || working}
       blockWhenModal
       hint="松开以导入存档文件夹或 ZIP"
     >
@@ -349,7 +378,7 @@ export function WorldHome({
         title="存档"
         subtitle="管理已登记世界，或只读查看外部存档。导入时可选择原目录或独立副本；复制和原目录模式的数据影响不同。"
       >
-        <Button primary disabled={busy || running} onClick={() => open("import")}>
+        <Button primary disabled={busy || working} onClick={() => open("import")}>
           导入旧存档
         </Button>
         <Button
@@ -421,9 +450,11 @@ export function WorldHome({
       <div className="world-grid">
         {items.map((w) => {
           const config = profiles.find((p) => p.id === w.profileId),
-            active = runtimeState.sessions?.some(
+            activeSession = runtimeState.sessions?.find(
               (s) => s.running && s.worldId === w.id,
             );
+          const active = !!activeSession;
+          const launchLabel = launchState(w, activeSession);
           const origin = studioWorld(w, studio);
           return (
             <article
@@ -454,6 +485,7 @@ export function WorldHome({
                 <h3><button className="world-name-button" disabled={w.copying || w.deleted} onClick={() => { setInitialTab("overview"); setFocusId(w.id); }}>{w.name}</button></h3>
                 {origin && <p>来自 MCStudio · {origin.projectName}</p>}
                 <p>启动配置：{config?.name || "请重新选择配置"}</p>
+                {launchLabel && <p className="muted">{launchLabel}</p>}
                 {!config && !w.deleted && (
                   <p className="muted">
                     原启动配置已不存在；可重新选择，或使用快速测试。
@@ -539,18 +571,19 @@ export function WorldHome({
                           busy ||
                           working ||
                           active ||
+                          !!pending(w.id) ||
                           !config ||
                           !!w.error ||
                           w.copying
                         }
                         onClick={() => {
-                          setFocusId(w.id);
+                          openWorkspace(w);
                           onStart(w.profileId, w.id);
                         }}
                       >
                         启动此存档
                       </Button>
-                      <Button disabled={busy || working || active || !!w.error || w.copying} onClick={() => setQuickWorld(w)}>快速测试</Button>
+                      <Button disabled={busy || working || !!active || !!pending(w.id) || !!w.error || w.copying} onClick={() => setQuickWorld(w)}>快速测试</Button>
                     </div>
                   )}
                   <div className="world-card-tools">
@@ -572,6 +605,13 @@ export function WorldHome({
                     打开目录
                   </Button>
                   {!w.deleted && <>
+                      <Button
+                        icon="copy" compact
+                        disabled={busy || active || working || !!pending(w.id) || !!w.error || w.copying || !w.ready}
+                        onClick={() => open("clone", w)}
+                      >
+                        复制存档
+                      </Button>
                       <Button
                         icon="trash" compact
                         danger
@@ -633,6 +673,7 @@ export function WorldHome({
               create: "新建存档",
               edit: "存档设置",
               import: "导入旧存档",
+              clone: "复制存档",
               delete: dialog.w?.linkedPath ? "移除存档？" : "删除存档？",
               restore: "恢复存档？",
               purge: dialog.w?.linkedPath ? "移除存档登记？" : "永久删除存档？",
@@ -651,6 +692,7 @@ export function WorldHome({
                 disabled={
                   working ||
                   (dialog.kind === "menu" && !playerName.trim()) ||
+                  (dialog.kind === "clone" && !name.trim()) ||
                   (["create", "edit", "import"].includes(dialog.kind) &&
                     !(
                       dialog.kind === "import" &&
@@ -668,6 +710,7 @@ export function WorldHome({
                       create: "创建存档",
                       edit: "保存存档设置",
                       import: "开始导入",
+                      clone: "创建副本",
                       delete: "移入回收站",
                       restore: "确认恢复",
                       purge: dialog.w?.linkedPath
@@ -761,11 +804,11 @@ export function WorldHome({
                   </div>
                 </Field>
                 <p>
-                  直接打开游戏菜单，不加载启动配置中的模组。自动选择游戏程序，优先使用正在运行的存档版本；进入游戏后可手动加入联机。
+                  直接打开游戏菜单，不加载启动配置中的模组。优先使用设置中的默认游戏程序；要沿用某个房主的版本，请使用「启动联机客户端」。
                 </p>
               </>
             )}
-            {["create", "edit", "import"].includes(dialog.kind) && (
+            {["create", "edit", "import", "clone"].includes(dialog.kind) && (
               <Field label="存档名称">
                 <input
                   value={name}
@@ -773,6 +816,9 @@ export function WorldHome({
                   onChange={(e) => setName(e.target.value)}
                 />
               </Field>
+            )}
+            {dialog.kind === "clone" && (
+              <p className="muted">副本有自己的存档目录和启动配置。外部模组源码需要在新配置中另行选择。</p>
             )}
             {dialog.kind === "import" && (
               <>

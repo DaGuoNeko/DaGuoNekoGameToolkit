@@ -164,7 +164,7 @@ class DebugController extends EventEmitter {
       !Number.isInteger(generation) ||
       generation !== session.connectionGeneration
     )
-      throw Error("游戏会话已更新，请刷新后重试");
+      throw Object.assign(Error("游戏会话已更新，请刷新后重试"), { code: "STALE_GENERATION" });
     if (ready && (session.state !== "game_ready" || !session.gameIpcConnected))
       throw Error("请先进入游戏世界，等待调试连接就绪");
     if (ready && !session.debugCapabilityEnabled)
@@ -187,7 +187,7 @@ class DebugController extends EventEmitter {
       .then(async () => {
         this.session(id, generation);
         guard?.();
-        const result = await this.server.request(
+        const result = await this.gameRequest(
           id,
           "game/code/execute",
           { code, isClient },
@@ -257,7 +257,7 @@ class DebugController extends EventEmitter {
             this.launchRoots.get(session.registrationId),
             async (code) => {
               this.session(sessionId, generation);
-              const result = await this.server.request(
+              const result = await this.gameRequest(
                 sessionId,
                 "game/code/execute",
                 { code, isClient: true },
@@ -276,7 +276,7 @@ class DebugController extends EventEmitter {
           throw Error("当前启动器未提供重载世界接口");
         // A world reload can disconnect IPC after acceptance. Do not replay it or
         // require the old connection generation to survive the reload itself.
-        const result = await this.server.request(
+        const result = await this.gameRequest(
           sessionId,
           "game/reload",
           { addons: action === "addons" },
@@ -299,6 +299,15 @@ class DebugController extends EventEmitter {
     return this.script(source)
       .replaceAll(this.prefix + "_pp", this.prefix + "_pp_" + suffix)
       .replaceAll(this.prefix + "_pm", this.prefix + "_pm_" + suffix);
+  }
+  async gameRequest(id, method, args, timeout) {
+    const started = Date.now();
+    try { return await this.server.request(id, method, args, timeout); }
+    catch (error) {
+      error.phase = method;
+      error.elapsedMs = Date.now() - started;
+      throw error;
+    }
   }
   async refresh() {
     await this.server.refreshSessions();

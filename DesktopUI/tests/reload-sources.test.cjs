@@ -132,6 +132,15 @@ async function fixture(t) {
     mods,
   };
 }
+test("restart rejects a replacement that would require compatibility beside another host before stopping", async t => {
+  const f = await fixture(t);
+  await f.sessions.start(f.id, f.b.id);
+  f.sessions.isolation.assess = async () => ({ reason: "兼容启动" });
+  const status = await f.service.status(f.context);
+  await assert.rejects(f.service.restart({ ...f.context, confirmed: true, token: status.token }), /无法同时启动.*兼容启动/);
+  assert.equal(f.worker.session.running, true);
+  assert.equal(f.sessions.workers.filter(w => w.session.running).length, 2);
+});
 test("reload compares saved sources without treating edits to source bytes or profile comments as a source switch", async (t) => {
   const f = await fixture(t);
   assert.equal((await f.service.status(f.context)).changed, false);

@@ -20,6 +20,7 @@ function api() {
     open: kernel.func("OpenProcess", "intptr_t", ["uint32_t", "bool", "uint32_t"]),
     close: kernel.func("CloseHandle", "bool", ["intptr_t"]),
     error: kernel.func("GetLastError", "uint32_t", []),
+    times: kernel.func("GetProcessTimes", "bool", ["intptr_t", "void *", "void *", "void *", "void *"]),
     current: kernel.func("GetCurrentProcess", "intptr_t", []),
     image: kernel.func("QueryFullProcessImageNameW", "bool", ["intptr_t", "uint32_t", "void *", k.inout(k.pointer("uint32_t"))]),
     token: security.func("OpenProcessToken", "bool", ["intptr_t", "uint32_t", k.out(k.pointer("intptr_t"))]),
@@ -77,7 +78,10 @@ function inventory(names) {
             const buffer = Buffer.alloc(65536), size = [32768];
             const file = a.image(handle, 0, buffer, size) ? buffer.toString("utf16le", 0, size[0] * 2) : null;
             if (file && path.win32.basename(file).toLowerCase() !== name.toLowerCase()) throw Error("进程身份在检查期间变化，请重试");
-            rows.push({ pid, name, path: file, ownerSid: ownerSid(a, handle), currentSid });
+            const times = Buffer.alloc(32);
+            const createdMs = a.times(handle, times, times.subarray(8), times.subarray(16), times.subarray(24))
+              ? Number(times.readBigUInt64LE() / 10000n) - 11644473600000 : null;
+            rows.push({ pid, name, parentPid: entry.th32ParentProcessID, createdMs, path: file, ownerSid: ownerSid(a, handle), currentSid });
           } finally { a.close(handle); }
         }
       }

@@ -6,6 +6,8 @@ const fs = require("node:fs/promises"),
   net = require("node:net");
 const { AutomationRouter } = require("../electron/domains/automation/automation-router.cjs");
 const { AutomationBridge } = require("../electron/domains/automation/automation-bridge.cjs");
+const { registerForeground, findForeground } = require("../electron/domains/automation/foreground-instance.cjs");
+const { atomicWrite } = require("../electron/services.cjs");
 const {
   allocateMcp,
   ownedEndpoint,
@@ -55,10 +57,17 @@ function fixture() {
   }));
   const sessions = {
     workers,
+    startQueue: Promise.resolve(),
+    pendingStarts: [],
+    publish() {},
+    enqueueStart: require("../electron/sessions.cjs").Sessions.prototype.enqueueStart,
     async start(...args) {
-      calls.push(["start", ...args]);
-      await new Promise((r) => setTimeout(r, 10));
-      return { selectedSession: "client2" };
+      return this.enqueueStart(args[1], async () => {
+        await args[3]?.beforeStart?.();
+        calls.push(["start", ...args]);
+        await new Promise((r) => setTimeout(r, 10));
+        return { selectedSession: "client2" };
+      });
     },
     async stop(id) {
       calls.push(["stop", id]);
@@ -93,6 +102,7 @@ function fixture() {
       list: async () => ({
         worlds: [{ id: "world", profileId: "profile", name: "world" }],
       }),
+      validateAssets: async () => ({ ok: true, digest: "fixture-digest", errors: [] }),
       importWorld: async (profileId, name, source, mode) => ({
         id: "w_imported",
         profileId,
@@ -148,6 +158,8 @@ function fixture() {
       };
     },
   });
+  sessions.worlds = router.worlds;
+  sessions.checkWorldAssets = require("../electron/sessions.cjs").Sessions.prototype.checkWorldAssets;
   return { router, workers, bridges, calls };
 }
 const json = (value) => JSON.parse(value.content[0].text);
@@ -174,6 +186,7 @@ test("MCP reports isolated engine versions and the actual running compatibility 
   assert.deepEqual(status.capabilities.isolatedHostGameVersions, [
     "3.10.0.436581",
     "3.10.0.448891",
+    "3.10.0.467018",
   ]);
   assert.equal(status.capabilities.terrainAutomation.buildHeightProbe, "isolated_only");
   const largeDimension = await router.call("toolbox_status", {});
@@ -381,7 +394,9 @@ test("launch retries deduplicate, preserve names, serialize starts and reject re
     requestId: "world-start",
     worldId: "world",
   });
-  assert.deepEqual(calls.at(-1), [
+  const { beforeStart, ...launchOptions } = calls.at(-1)[4];
+  assert.equal(typeof beforeStart, "function");
+  assert.deepEqual([...calls.at(-1).slice(0, 4), launchOptions], [
     "start",
     "profile",
     "world",
@@ -478,7 +493,12 @@ test("authenticated loopback bridge + real SDK stdio client supports offline too
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "dgn-automation-"));
   const { router } = fixture(),
     bridge = new AutomationBridge(root, router);
+  const registry = path.join(root, "DaGuoNeko_GameToolkit");
+  let shown = 0;
+  const unregister = await registerForeground(registry, root,
+    () => bridge.server?.listening ? router.instanceId : "disabled", () => shown++, atomicWrite);
   t.after(async () => {
+    await unregister();
     await bridge.setEnabled(false);
     assert.equal(path.dirname(root), os.tmpdir());
     await fs.rm(root, { recursive: true, force: true });
@@ -512,6 +532,7 @@ test("authenticated loopback bridge + real SDK stdio client supports offline too
       "--data-dir",
       root,
     ],
+    env: { LOCALAPPDATA: root },
     stderr: "pipe",
   });
   t.after(() => client.close());
@@ -521,12 +542,14 @@ test("authenticated loopback bridge + real SDK stdio client supports offline too
     /本地多人测试默认使用存档房主 \+ 多开客户端/,
   );
   assert.match(client.getInstructions(), /只有用户明确要求远程联机/);
+  assert.equal(json(await client.callTool({ name: "open_toolbox" })).instanceId, router.instanceId);
+  assert.equal(shown, 1);
   const guidance = json(
     await client.callTool({ name: "toolbox_status", arguments: {} }),
   ).localMultiplayer;
   assert.equal(guidance.scope, "local_host_and_clients");
   assert.ok(guidance.steps.includes("launch_joined_client"));
-  assert.equal((await client.listTools()).tools.length, 75);
+  assert.deepEqual((await client.listTools()).tools.map(t => t.name), require("../electron/domains/automation/automation-tools.cjs").tools.map(t => t.name));
   assert.equal(
     json(await client.callTool({ name: "toolbox_status", arguments: {} }))
       .online,
@@ -542,12 +565,13 @@ test("authenticated loopback bridge + real SDK stdio client supports offline too
     "only-2",
   );
   await bridge.setEnabled(false);
-  assert.equal(
-    json(await client.callTool({ name: "toolbox_status", arguments: {} }))
-      .online,
-    false,
-  );
-  assert.equal((await client.listTools()).tools.length, 75);
+  const disabled = json(await client.callTool({ name: "toolbox_status", arguments: {} }));
+  assert.equal(disabled.online, false);
+  assert.match(disabled.message, /AI MCP 已关闭/);
+  assert.equal(shown, 1);
+  assert.equal((await client.callTool({ name: "list_clients" })).isError, true);
+  assert.equal((await findForeground(registry)).state, "disabled");
+  assert.deepEqual((await client.listTools()).tools.map(t => t.name), require("../electron/domains/automation/automation-tools.cjs").tools.map(t => t.name));
 });
 test("MCDK proxy performs real HTTP initialize/list/call and preserves image content", async (t) => {
   const http = require("node:http");

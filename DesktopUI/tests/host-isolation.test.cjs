@@ -141,9 +141,12 @@ test("isolated Sessions allow different worlds, reject duplicate saves and stop 
   await store.updateSettings({
     GameWindowSize: { enabled: true, width: 1600, height: 900 },
   });
-  await manager.start(p.project.id, a.id);
-  const aid = manager.session.id;
-  await manager.start(p.project.id, b.id);
+  const first = manager.start(p.project.id, a.id);
+  const second = manager.start(p.project.id, b.id);
+  assert.deepEqual(manager.state().pendingStarts.map(s => s.phase), ["queued", "queued"]);
+  const aid = (await first).selectedSession;
+  await second;
+  assert.deepEqual(manager.state().pendingStarts, []);
   for (const options of launches) {
     const snapshot = JSON.parse(
       await fs.readFile(path.join(options.cwd, ".mcdev.json"), "utf8"),
@@ -189,6 +192,32 @@ test(
     await second.stop();
   },
 );
+test("offline copying holds the LevelDB file against other writers and releases it", { skip: process.platform !== "win32" }, async t => {
+  const root = await temp(t), runtime = path.resolve("runtime");
+  const lock = path.join(root, "LOCK"), name = "Local\\DgnOffline-test-" + crypto.randomUUID();
+  const reserve = () => reserveIsolation(runtime, name, lock, { holdWorldLock: true });
+  for (const exists of [true, false]) {
+    if (exists) await fs.writeFile(lock, "");
+    const lease = await reserve();
+    try {
+      assert.equal(lease.worldLockHeld, true);
+      await assert.rejects(fs.open(lock, "r+"), { code: "EBUSY" });
+      await assert.rejects(reserve(), /已有主机/);
+    } finally {
+      await lease.stop();
+    }
+    assert.equal(lease.worldLockHeld, false);
+    if (exists) await fs.unlink(lock);
+    else await assert.rejects(fs.stat(lock), { code: "ENOENT" });
+  }
+  const missingDb = path.join(root, "missing-db");
+  const lease = await reserveIsolation(runtime, name, path.join(missingDb, "LOCK"), {holdWorldLock:true});
+  try {
+    assert.equal(lease.active, true);
+    assert.equal(lease.worldLockHeld, false);
+    await assert.rejects(fs.stat(missingDb), {code:"ENOENT"});
+  } finally { await lease.stop(); }
+});
 test("native world mapping preserves original packs and redirects runtime files in launcher and game", { skip: process.platform !== "win32" }, async (t) => {
   const root = await temp(t), probe = path.resolve("native/host-isolation/build/isolation-probe.exe");
   try { await fs.access(probe); } catch { t.skip("Build native isolation probe first"); return; }

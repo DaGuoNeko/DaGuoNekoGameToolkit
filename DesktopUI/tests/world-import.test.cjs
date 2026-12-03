@@ -67,6 +67,7 @@ test("independent background imports can copy at the same time", async (t) => {
   });
   const one = worlds.importWorld(id, "one", first, "copy", undefined, { parallel: true });
   while (entered < 1) await new Promise(resolve => setTimeout(resolve, 5));
+  await assert.rejects(worlds.importWorld(id,"same again",first),{code:"WORLD_BUSY"});
   const two = worlds.importWorld(id, "two", second, "copy", undefined, { parallel: true });
   const deadline = Date.now() + 1000;
   while (entered < 2 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5));
@@ -75,6 +76,29 @@ test("independent background imports can copy at the same time", async (t) => {
   release();
   await Promise.all([one, two]);
   assert.equal((await worlds.list()).worlds.filter(world => world.copying).length, 0);
+});
+test("an isolated running host allows archive imports and safe cloning of a different save", async t => {
+  const { root, worlds, id } = await setup(t);
+  const archive = path.join(root, "source.mcworld");
+  await fs.writeFile(archive, zip([{ name: "level.dat", data: levelData() }]));
+  worlds.busy = () => true;
+  const reserved = [];
+  let activeWorld;
+  worlds.mutationGuard = async ids => {
+    if (ids.includes(activeWorld)) throw Error("此存档仍在运行");
+  };
+  worlds.reserveWorld = async source => {
+    reserved.push(source);
+    return { stop: async () => reserved.push("released") };
+  };
+  const a = await worlds.importWorld(id, "A", archive, "copy", undefined, { parallel: true });
+  const b = await worlds.importWorld(id, "B", archive);
+  activeWorld = a.id;
+  assert.deepEqual(reserved, []);
+  await assert.rejects(worlds.importWorld(id, "A copy", null, "copy", a.id), /仍在运行/);
+  const clone = await worlds.importWorld(id, "B copy", null, "copy", b.id);
+  assert.notEqual(clone.id, b.id);
+  assert.deepEqual(reserved, [worlds.location(b.id), "released"]);
 });
 
 test("background linked imports keep direct sources and run outside the index queue", async (t) => {
@@ -93,6 +117,43 @@ test("background linked imports keep direct sources and run outside the index qu
   assert.deepEqual(new Set(listed.map(world => world.path)), new Set([first, second]));
   await worlds.checkLaunch(id, { world_folder_name: folderFor(results[0].id) });
   assert.equal((await fs.lstat(worlds.location(results[0].id))).isSymbolicLink(), true);
+});
+
+test("directory import waits out an unrelated launch at commit and requires a database lease with unmanaged games", async t => {
+  const {root, worlds, id} = await setup(t), source = path.join(root, "input");
+  await fs.mkdir(source);
+  await fs.writeFile(path.join(source, "level.dat"), levelData());
+  const sessions = {workers:[]}, inventory = {conflicts:async () => [{pid:123}]};
+  const {assertWorldMutation} = require("../electron/domains/worlds/world-mutation.cjs");
+  worlds.mutationGuard = (ids,r) => {
+    const check = assertWorldMutation(sessions, inventory, ids, r);
+    if (sessions.starting) copying();
+    return check;
+  };
+  let held = false, releases = 0;
+  worlds.reserveWorld = async () => ({worldLockHeld:held, stop:async () => { releases++; }});
+  await assert.rejects(worlds.importWorld(id, "blocked", source), {code:"WORLD_BUSY", blockingPid:123});
+  assert.equal(releases, 1);
+  assert.equal((await worlds.list()).worlds.length, 0);
+  held = true;
+  let resume, copying;
+  const reached = new Promise(resolve => { copying = resolve; });
+  const settled = new Promise(resolve => { resume = resolve; });
+  const imported = worlds.importWorld(id, "independent", source, "copy", undefined, {onProgress(p) {
+    if (p.message === "正在校验导入结果") {
+      sessions.starting = true;
+      sessions.startingWorld = {worldId:"other", settled};
+    }
+  }});
+  await reached;
+  try {
+    assert.equal((await worlds.list()).worlds[0].copying, true);
+    sessions.workers.push({session:{running:true, worldId:"other", actualWorldPath:path.join(root,"other"), storageMode:"isolated"}});
+  } finally { sessions.starting = false; resume(); }
+  const w = await imported;
+  assert.equal(w.copying, undefined);
+  assert.equal(releases, 2);
+  assert.equal((await worlds.list()).worlds[0].ready, true);
 });
 
 test("linked directories use the same files on both sides and recycle/purge never delete the source", async (t) => {
@@ -280,6 +341,8 @@ test("ZIP traversal, aliases, links, encryption, duplicates and oversized output
   const file = path.join(root, "bad.zip");
   const bad = [
     { name: "../escape" },
+    { name: "..\\escape" },
+    { name: "C:\\escape" },
     { name: "/absolute" },
     { name: "C:/escape" },
     { name: "world/CON.txt" },
@@ -300,6 +363,8 @@ test("ZIP traversal, aliases, links, encryption, duplicates and oversized output
   }
   for (const pair of [
     [{ name: "world/db/a" }, { name: "world/db/A" }],
+    [{ name: "world/db/a" }, { name: "world\\db\\a" }],
+    [{ name: "world/db/" }, { name: "world\\db\\" }],
     [{ name: "world/db" }, { name: "world/db/a" }],
   ]) {
     await fs.writeFile(
@@ -354,4 +419,11 @@ test("CRC failure preserves an unlaunchable partial card; active games and manag
   await worlds.recycle(id, record.id, true);
   await worlds.purge([record.id], true);
   await fs.rename(file, file + ".moved"); // The failed import released the source ZIP handle.
+});
+
+test("Windows separators are normalized before ZIP import", async t => {
+  const {root,worlds,id} = await setup(t), file = path.join(root,"windows.mcworld");
+  await fs.writeFile(file,zip([{name:"world\\level.dat",data:levelData()},{name:"world\\db\\marker",data:Buffer.from("ok")}]));
+  const world = await worlds.importWorld(id,"windows",file);
+  assert.equal(await fs.readFile(path.join(worlds.location(world.id),"db/marker"),"utf8"),"ok");
 });

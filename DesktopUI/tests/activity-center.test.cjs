@@ -53,3 +53,19 @@ test("activity center folds repeated errors and compacts its journal", async t =
   await reopened.load();
   assert.equal(reopened.snapshot().events[0].repeatCount, 3);
 });
+
+test("journal noise cannot evict tasks or lose repeated updates on compaction", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "dgn-journal-"));
+  t.after(() => fs.rm(root,{recursive:true,force:true}));
+  const c = new ActivityCenter(root);
+  await fs.mkdir(c.directory,{recursive:true});
+  const rows = Array.from({length:72},(_,i)=>({kind:"task",task:{id:String(i),status:"success"}}));
+  rows.push({kind:"event",event:{id:"e",method:"game.logs",level:"error"}});
+  for(let i=2;i<=5500;i++) rows.push({kind:"event-update",event:{id:"e",repeatCount:i}});
+  await fs.writeFile(c.file,rows.map(row=>JSON.stringify(row)).join("\n"));
+  await c.load(); await c.compact();
+  const reopened = new ActivityCenter(root);
+  await reopened.load();
+  assert.equal(reopened.snapshot().tasks.length,72);
+  assert.equal(reopened.snapshot().events[0].repeatCount,5500);
+});

@@ -8,7 +8,6 @@ const groups = [
   ["update", "工具箱更新", "refresh"],
   ["appearance", "外观", "sun"],
   ["shortcuts", "快捷键", "settings"],
-  ["launcher", "启动器", "launch-profile"],
 ];
 
 export function SettingsWorkspace({ children }) {

@@ -312,3 +312,27 @@ test(
     }
   },
 );
+
+test("slow session does not stall peers, retries back off and recovery is separate", async t => {
+  const f = await fixture(t), [a,b] = f.workers, events = [], discover = f.logs.discover;
+  let rejectSlow;
+  f.logs.onError = e => events.push(e);
+  f.logs.discover = (...args) => args[2] === a ? new Promise((_,reject)=>{ rejectSlow=reject; }) : discover(...args);
+  const pending = f.logs.tick();
+  await f.logs.records.get(b.session.id).pending;
+  const file = path.join(f.directory,f.names[1]);
+  await fs.appendFile(file,"other session still collecting\n");
+  await f.logs.tick();
+  assert(f.logs.snapshot(b.session.id).logs.some(l=>l.text==="other session still collecting"));
+  rejectSlow(Error("fixture timeout")); await pending;
+  const r = f.logs.records.get(a.session.id);
+  assert.equal(r.retryAt-r.failure.lastTime,10000);
+  await f.logs.tick(); assert.equal(events.length,1);
+  f.logs.discover = (...args) => args[2]===a ? Promise.reject(Error("fixture timeout")) : discover(...args);
+  for(const delay of [30000,60000,60000]) {
+    r.retryAt=0; await f.logs.tick(); assert.equal(r.retryAt-r.failure.lastTime,delay);
+  }
+  assert.equal(r.failure.count,4);
+  f.logs.discover=discover; r.retryAt=0; await f.logs.tick();
+  assert(!r.failure); assert.equal(events.at(-1).method,"game.logs.recovered");
+});

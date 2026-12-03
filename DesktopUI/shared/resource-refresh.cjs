@@ -2,7 +2,7 @@
 const methods = new Set([
   "settings.update", "project.save", "projects.add", "projects.remove", "projects.relocate", "project.backup",
   "profiles.create", "profiles.rename", "profiles.remove", "mods.save", "mods.remove", "mods.import-profiles", "mods.add-directories",
-  "worlds.create", "worlds.update", "worlds.import", "worlds.rename", "worlds.recycle", "worlds.restore", "worlds.purge", "worlds.copy", "worlds.select",
+  "worlds.create", "worlds.update", "worlds.import", "worlds.clone", "worlds.rename", "worlds.recycle", "worlds.restore", "worlds.purge", "worlds.copy", "worlds.select",
   "worlds.sync-pack-versions", "worlds.rebind-pack-uuids", "worlds.edit-pack", "world-actions.save", "world-actions.run",
   "launch.start", "launch.quick", "launch.blank", "launch.joined", "launch.stop", "debug.restartLatest", "debug.execute", "debug.reload",
   "ui-editor.save", "ui-editor.save-as", "game-options.save",

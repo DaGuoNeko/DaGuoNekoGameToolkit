@@ -7,7 +7,7 @@ const p = require("./protocol.cjs");
 const { resolvePaths, profileDefaults } = require("../domains/profiles/profiles.cjs");
 const { atomicWrite } = require("../services.cjs");
 const { OreJoin, hostIdentity } = require("../domains/client/ore-join.cjs");
-const { checkEngine } = require("../domains/client/ore-native.cjs");
+const { checkNetworkEngine } = require("../domains/client/ore-native.cjs");
 const { readJoinRoom } = require("../domains/client/client-join-room.cjs");
 const { proofCode } = require("../domains/client/client-join-proof.cjs");
 const { menuPlayerName } = require("../domains/client/menu-name.cjs");
@@ -43,7 +43,7 @@ class Rooms {
     this.transport = options.transport || new OreJoin(runtime, {
       startupReady: (worker, pid) => sessions.gameLogs?.startupReady(worker, pid),
     });
-    this.checkEngine = options.checkEngine || checkEngine;
+    this.checkEngine = options.checkEngine || checkNetworkEngine;
     this.clock = options.clock || (() => Date.now());
     this.wait = options.wait || delay;
     this.onError = options.onError || (() => {});

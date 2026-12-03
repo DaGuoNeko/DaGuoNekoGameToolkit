@@ -73,6 +73,7 @@ function readJson(bytes) {
 }
 function collectReferences(value, key, out, file) {
   if (typeof value === "string") {
+    if (/^[#$]/.test(key)) return;
     if (refKey.test(key || "") && !value.trim()) out.push({ type: "empty_resource_path", file, key });
     if (refKey.test(key || "") && value && pathValue.test(value) &&
         (/[\\/]/.test(value) || /\.(?:png|tga|jpg|jpeg|json|jsonc|material)$/i.test(value)))

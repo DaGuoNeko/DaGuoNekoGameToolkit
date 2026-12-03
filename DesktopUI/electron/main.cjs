@@ -14,15 +14,15 @@ const {
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
-const { WorkspaceStore, Launcher } = require("./services.cjs");
+const { WorkspaceStore, Launcher, atomicWrite } = require("./services.cjs");
+const { defaultRoot, registerForeground } = require("./domains/automation/foreground-instance.cjs");
 const { discoverGames } = require("./domains/game/discovery.cjs");
 const { inspectEngine, profilesForDiscovery } = require("./domains/client/engine-profiles.cjs");
-const { formatLine } = require("./domains/game/history.cjs");
 const { GameLogs } = require("./domains/game/game-logs.cjs");
 const { DebugController } = require("./debug/controller.cjs");
 const { InspectorWindow, inspectorMethods } = require("./inspector-window.cjs");
 const { WorldLibrary } = require("./domains/worlds/worlds.cjs");
-const { assertWorldMutation } = require("./domains/worlds/world-mutation.cjs");
+const { assertWorldMutation, verifiedWorker } = require("./domains/worlds/world-mutation.cjs");
 const { WorldActions } = require("./domains/worlds/world-actions.cjs");
 let worldActions;
 const { ArchitectureImport } = require("./domains/worlds/architecture-import.cjs");
@@ -67,10 +67,12 @@ const execFile = require("node:util").promisify(
 );
 app.setName("大果喵游戏工具箱");
 app.setAppUserModelId("com.daguoneko.gametoolkit");
-const dataRoot =
-  process.env.DGN_GAME_DATA_DIR ||
-  path.join(process.env.LOCALAPPDATA, "DaGuoNeko_GameToolkit");
-app.setPath("userData", path.join(dataRoot, "Electron"));
+const userRoot = defaultRoot();
+const dataRoot = process.env.DGN_GAME_DATA_DIR || userRoot;
+// 所有启动方先在同一用户目录竞争系统锁；浏览器数据仍留在本次的数据目录。
+app.setPath("userData", path.join(userRoot, "Electron"));
+const ownsForeground = app.requestSingleInstanceLock();
+if (ownsForeground) app.setPath("userData", path.join(dataRoot, "Electron"));
 protocol.registerSchemesAsPrivileged([
   {
     scheme: "app",
@@ -79,8 +81,8 @@ protocol.registerSchemesAsPrivileged([
 ]);
 const store = new WorkspaceStore(dataRoot);
 const activityCenter = new ActivityCenter(dataRoot);
-const reportBackgroundError = ({ method = "background", message }) => {
-  activityCenter.event({ method, level: "error", source: "background", message: String(message || "后台操作失败").slice(0, 2000) });
+const reportBackgroundError = ({ method = "background", message, level = "error", details, incident, sessionId, worldId, requestId, code, blockingPid, elapsedMs, phase }) => {
+  activityCenter.event({ method, level, incident, details: { ...details, sessionId, worldId, requestId, code, blockingPid, elapsedMs, phase }, source: "background", message: String(message || "后台操作失败").slice(0, 2000) });
 };
 const { GameProcesses } = require("./domains/game/game-processes.cjs");
 const gameProcesses = new GameProcesses({
@@ -114,6 +116,8 @@ const { ContentIndex } = require("./domains/profiles/content-index.cjs");
 const contentIndex = new ContentIndex(modLibrary);
 const { importModelProject, prepareModelProject, writeModelProject } = require("./domains/profiles/model-projects.cjs");
 const { resolveWorld, runContentCommand } = require("./domains/profiles/content-commands.cjs");
+const { PreviewWindow } = require("./domains/automation/preview-window.cjs");
+const previewWindow = new PreviewWindow(__dirname);
 const { GameOptions } = require("./domains/game/game-options.cjs");
 const { NeteaseConfigs } = require("./domains/game/netease-config.cjs");
 const { QuickLaunch } = require("./domains/game/quick-launch.cjs");
@@ -146,6 +150,7 @@ const gameOptions = new GameOptions(
   },
 );
 const { FileSelections } = require("./file-selection.cjs");
+const { readSchematic, schematicPreview } = require("./domains/worlds/schematic.cjs");
 const fileSelections = new FileSelections();
 let win,
   launcher,
@@ -566,7 +571,7 @@ async function dispatch(method, args, source = win) {
         throw Error("正在保存项目，请稍后操作");
       if (
         launcher.starting ||
-        (launcher.session?.running && launcher.session.projectId === args.id)
+        launcher.profileRunning(args.id)
       )
         throw Error("请先结束此项目的运行会话");
       return (await store.removeProject(args.id)).projects;
@@ -577,7 +582,7 @@ async function dispatch(method, args, source = win) {
       store.project(args.id);
       if (
         launcher.starting ||
-        (launcher.session?.running && launcher.session.projectId === args.id)
+        launcher.profileRunning(args.id)
       )
         throw Error("请先结束此项目的运行会话");
       const result = await dialog.showOpenDialog(win, {
@@ -586,6 +591,8 @@ async function dispatch(method, args, source = win) {
       });
       if (result.canceled || !result.filePaths.length)
         return { canceled: true };
+      if (launcher.starting || launcher.profileRunning(args.id) || store.projectQueues.has(args.id))
+        throw Error("项目正在使用或保存中，请结束对应操作后再定位");
       return {
         projects: (await store.relocateProject(args.id, result.filePaths[0]))
           .projects,
@@ -740,8 +747,11 @@ async function dispatch(method, args, source = win) {
         const info = await worlds.inspect(world);
         if (info.deleted || !info.ready || !info.present) throw Error("来源存档不可用，请重新选择");
         args = { ...args, source: info.path, kind: "bedrock" };
+      } else if (args.kind === "schematic") {
+        if (!/^[a-f0-9]{64}$/.test(args.schematicDigest)) throw Error("请先选择并预览建筑模板");
+        args = { ...args, schematicSelection: await fileSelections.require(args.source, "schematic") };
       } else await fileSelections.require(args.source,["directory","archive"]);
-      if(args.kind==="java") await fileSelections.require(args.chunkerJar,"chunker");
+      if (args.kind === "java" || args.kind === "schematic") await fileSelections.require(args.chunkerJar, "chunker");
       return architectureImport.call("prepare", args);
     }
     case "architecture.start-source":
@@ -778,6 +788,16 @@ async function dispatch(method, args, source = win) {
       await fileSelections.allow(result.filePaths[0],"chunker");
       return result.filePaths[0];
     }
+    case "architecture.pick-schematic": {
+      const result = await dialog.showOpenDialog(win, {
+        title: "选择 Schematic 建筑模板",
+        filters: [{ name: "Schematic", extensions: ["schematic"] }],
+        properties: ["openFile"],
+      });
+      if (result.canceled || !result.filePaths.length) return null;
+      const selection = await fileSelections.allow(result.filePaths[0], "schematic");
+      return { source: selection.path, ...schematicPreview(await readSchematic(selection.path, selection)) };
+    }
     case "worlds.update":
       if (launcher.starting) throw Error("正在准备启动，请稍后修改存档设置");
       return worlds.update(args.worldId, args);
@@ -793,6 +813,14 @@ async function dispatch(method, args, source = win) {
         args.source,
         args.mode,
       );
+    }
+    case "worlds.clone": {
+      if (args.confirmed !== true) throw Error("请确认复制存档");
+      const { AUTO_IMPORT_PROFILE } = require("../shared/world-import-model.cjs");
+      return activityCenter.background("worlds.clone", async ({ update }) => {
+        update({ message: "正在复制存档到独立目录", completed: null, total: null });
+        return worlds.importWorld(AUTO_IMPORT_PROFILE, args.name, null, "copy", args.worldId);
+      }, { source: "ui", message: "等待复制存档" });
     }
     case "worlds.pick-import": {
       const archive = args.kind === "zip";
@@ -853,8 +881,28 @@ async function dispatch(method, args, source = win) {
         (await fileSelections.readImage(args.path)).toString("base64")
       );
     }
-    case "launch.start":
-      return launcher.start(args.profileId || args.id, args.worldId || null);
+    case "launch.preview-worlds": {
+      if (!Array.isArray(args.worldIds) || args.worldIds.length > 30 || args.worldIds.some(id => typeof id !== "string"))
+        throw Error("请选择要检查的存档");
+      const previews = [];
+      for (const id of args.worldIds) {
+        previews.push(await launcher.previewWorld(id).catch(error => ({
+          worldId: id, mode: "blocked", reason: error.message,
+        })));
+      }
+      return previews;
+    }
+    case "launch.start": {
+      const worldId = args.worldId || null;
+      if (args.assetPreflight === "report" && args.confirmed !== true)
+        throw Error("请先确认仅记录资源预检后尝试启动");
+      return launcher.start(args.profileId || args.id, worldId, null, worldId ? {
+        beforeStart: async () => {
+          const assets = await launcher.checkWorldAssets(worldId, args.assetPreflight);
+          if (!assets.ok) activityCenter.event({ method: "launch.start", level: "warning", message: `确认忽略 ${assets.errorCount} 项资源预检问题后启动` });
+        },
+      } : null);
+    }
     case "launch.quick":
       return launcher.start(null, args.worldId, null, {
         quickTest: { modIds: args.modIds, revision: args.revision },
@@ -1116,7 +1164,7 @@ async function dispatch(method, args, source = win) {
       worldDataWriteBusy = true;
       const task = activityCenter.start(method, { title: method.endsWith("restore") ? "恢复存档字段" : "备份并保存存档字段", source: "ui" });
       try {
-        const result = await worlds.run(() => worlds.withWorldLock(snapshot.worldId || snapshot.source, () => method.endsWith("restore") ? worldDataEdits.restore(snapshot.source, args.backupId, args.confirmed) : worldDataEdits.apply(args.token, args.confirmed)));
+        const result = await worlds.withWorldLock(snapshot.worldId || snapshot.source, () => worlds.run(() => method.endsWith("restore") ? worldDataEdits.restore(snapshot.source, args.backupId, args.confirmed) : worldDataEdits.apply(args.token, args.confirmed)));
         activityCenter.finish(task.id, "success"); return result;
       } catch (error) { activityCenter.finish(task.id, "failed", error.message); throw error; }
       finally {
@@ -1178,21 +1226,24 @@ async function dispatch(method, args, source = win) {
       return true;
     }
     case "launch.stop":
+      launcher.worker(args.sessionId);
       return launcher.stop(args.sessionId);
     case "launch.state":
       return launcher.state();
-    case "logs.clear":
+    case "logs.clear": {
+      const worker = launcher.worker(args.sessionId);
       launcher.historyArchive(args.channel);
       if (args.channel === "game") {
-        launcher.gameLogs.clear(launcher.session?.id);
-        return launcher.gameLogs.snapshot(launcher.session?.id, args.level);
+        launcher.gameLogs.clear(worker.session.id);
+        return launcher.gameLogs.snapshot(worker.session.id, args.level);
       }
-      return launcher.clearLogs();
+      return launcher.clearLogs(worker.session.id);
+    }
     case "logs.gameState":
       return launcher.gameLogs.snapshot(args.sessionId, args.level);
     case "logs.gameFolder": {
       const directory =
-        launcher.gameLogs.records.get(launcher.session?.id)?.directory ||
+        launcher.gameLogs.records.get(launcher.worker(args.sessionId).session.id)?.directory ||
         launcher.gameLogs.directory;
       if (!(await fs.stat(directory)).isDirectory())
         throw Error("游戏原始日志目录尚未生成");
@@ -1223,11 +1274,12 @@ async function dispatch(method, args, source = win) {
       return true;
     }
     case "logs.source": {
+      const worker = args.historyId ? null : launcher.worker(args.sessionId);
       const entries = args.historyId
         ? []
         : args.channel === "game"
-          ? launcher.gameLogs.snapshot(launcher.session?.id, args.level).logs
-          : launcher.logs;
+          ? launcher.gameLogs.snapshot(worker.session.id, args.level).logs
+          : worker.logs;
       const entry = args.historyId
         ? await launcher.history.entry(
             args.historyId,
@@ -1245,10 +1297,10 @@ async function dispatch(method, args, source = win) {
         ? (await launcher.history.list(args.channel)).find(
             (item) => item.id === args.historyId,
           )?.projectId
-        : launcher.session?.projectId;
+        : worker.session.projectId;
       const snapshot =
-        !args.historyId && launcher.current?.sourceSnapshot
-          ? launcher.current.sourceSnapshot
+        worker?.sourceSnapshot
+          ? worker.sourceSnapshot
           : await store.readProject(projectId);
       if (!snapshot.config) throw Error(snapshot.error);
       const target = await locateSource(sourceRoots(snapshot), match[1]);
@@ -1256,6 +1308,7 @@ async function dispatch(method, args, source = win) {
       return { file: target, line: Number(match[2]) || null };
     }
     case "logs.export": {
+      const id = args.id || launcher.worker(args.sessionId).session.id;
       const result = await dialog.showSaveDialog(win, {
         title: "导出运行日志",
         defaultPath:
@@ -1263,14 +1316,7 @@ async function dispatch(method, args, source = win) {
         filters: [{ name: "日志文件", extensions: ["log", "txt"] }],
       });
       if (result.canceled || !result.filePath) return false;
-      const id = args.id || launcher.session?.id;
-      if (id) await launcher.history.export(id, result.filePath, args.channel);
-      else
-        await fs.writeFile(
-          result.filePath,
-          launcher.logs.map(formatLine).join(""),
-          "utf8",
-        );
+      await launcher.history.export(id, result.filePath, args.channel);
       return true;
     }
     case "web.open": {
@@ -1323,17 +1369,23 @@ async function dispatch(method, args, source = win) {
       throw Error("不支持的操作");
   }
 }
-if (!app.requestSingleInstanceLock()) app.quit();
+if (!ownsForeground) app.quit();
 else {
-  app.on("second-instance", () => {
-    if (win) {
-      win.show();
-      win.focus();
-    }
-  });
+  let windowReady = false, windowClosed = false, unregisterForeground;
+  const showForeground = () => {
+    if (!windowReady || !win || win.isDestroyed()) return;
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+  };
+  app.on("second-instance", showForeground);
   app
     .whenReady()
     .then(async () => {
+      unregisterForeground = await registerForeground(userRoot, dataRoot, () =>
+        windowClosed ? "closing" : !windowReady ? "starting" :
+          automation?.server?.listening ? automation.router.instanceId : "disabled",
+      showForeground, atomicWrite);
       await store.load();
       await activityCenter.load();
       await profiles.initialize();
@@ -1416,14 +1468,19 @@ else {
               launcher?.starting ||
               launcher?.stopping
             ),
-          mutationGuard: (ids) =>
+          mutationGuard: (ids, resource) =>
             assertWorldMutation(
               launcher,
               process.env.DGN_GAME_DATA_DIR
                 ? { conflicts: async () => [] }
                 : gameProcesses,
-              ids,
+              ids, resource,
             ),
+          reserveWorld: async (source) => {
+            const actual = await fs.realpath(source);
+            const digest = require("node:crypto").createHash("sha256").update(actual.toLowerCase()).digest("hex");
+            return reserveIsolation(runtimeRoot, "Local\\DgnHost-" + digest, path.join(actual, "db/LOCK"), { holdWorldLock: true });
+          },
           gameRunning: async () => {
             if (process.env.DGN_GAME_DATA_DIR) return false;
             return gameProcesses.any();
@@ -1519,6 +1576,17 @@ else {
       automation = new AutomationBridge(
         dataRoot,
         new AutomationRouter({
+          version: app.getVersion(),
+          processStatus: async () => {
+            try {
+              const workers = launcher.workers.filter(w => w.session?.running);
+              const unverifiedProcesses = [];
+              for (const p of await gameProcesses.conflicts())
+                if (!(await verifiedWorker(workers, p))) unverifiedProcesses.push({pid:p.pid, name:p.name});
+              return {unverifiedProcesses};
+            } catch { return {processInventoryError:"无法确认游戏进程归属"}; }
+          },
+          buildId: require("node:crypto").createHash("sha256").update(await fs.readFile(__filename)).digest("hex"),
           sessions: launcher,
           debug: debuggerService,
           worlds,
@@ -1526,6 +1594,16 @@ else {
           contentIndex,
           studioRoot: path.join(dataRoot, "model-studio"),
           skins: npcSkins,
+          renderPreview: payload => previewWindow.render(payload),
+          captureToolbox: async () => {
+            if (!win || win.isDestroyed() || win.isMinimized()) throw Error("工具箱窗口不存在或已最小化");
+            const contents = win.webContents;
+            const page = await contents.executeJavaScript('document.querySelector(".sidebar button.active")?.getAttribute("aria-label") || document.title');
+            const png = await contents.capturePage();
+            if (png.isEmpty()) throw Error("工具箱窗口截图为空");
+            return { content: [{ type: "image", mimeType: "image/png", data: png.toPNG().toString("base64") },
+              { type: "text", text: JSON.stringify({ source: "visible-ui", page, mayContainUnsavedDraft: true, ...png.getSize(), capturedAt: new Date().toISOString(), gameValidated: false }) }] };
+          },
           store,
           joiner: clientJoiner,
           profiles,
@@ -1649,6 +1727,7 @@ else {
         callback(false),
       );
       ipcMain.handle("request", async (event, method, args = {}) => {
+        const started = Date.now();
         const source = BrowserWindow.fromWebContents(event.sender);
         if (
           !source ||
@@ -1679,13 +1758,13 @@ else {
                 method,
                 projectId,
                 source: automatic ? "system" : "ui",
-                ...(failure ? { level: "error", message: "失败：" + method + "：" + failure } : { message: "完成：" + method }),
+                ...(failure ? { level: "error", details: { phase:method, elapsedMs:Date.now()-started }, message: "失败：" + method + "：" + failure } : { message: "完成：" + method }),
               });
           }
           return { ok: true, result };
         } catch (error) {
           if (!error?.activityLogged)
-            activityCenter.event({ method, projectId: args.projectId || args.profileId || null, level: "error", source: method === "update.check" && args.automatic === true ? "system" : "ui", message: "失败：" + method + "：" + (error.message || String(error)) });
+            activityCenter.event({ method, projectId: args.projectId || args.profileId || null, level: ["WORLD_BUSY", "STALE_GENERATION"].includes(error.code) ? "warning" : "error", details: { sessionId:args.sessionId, worldId:args.worldId, code:error.code, blockingPid:error.blockingPid, phase:error.phase || method, elapsedMs:error.elapsedMs ?? Date.now()-started }, source: method === "update.check" && args.automatic === true ? "system" : "ui", message: method === "debug.execute" ? (error.code === "STALE_GENERATION" ? error.message : "游戏代码执行失败") : "失败：" + method + "：" + (error.message || String(error)) });
           return { ok: false, error: error.message };
         }
       });
@@ -1745,7 +1824,7 @@ else {
         __dirname,
         () => (nativeTheme.shouldUseDarkColors ? "#191919" : "#ffffff"),
       );
-      win.on("closed", () => inspectorWindow.destroy());
+      win.on("closed", () => { windowClosed = true; inspectorWindow.destroy(); });
       win.webContents.on("will-navigate", (event) => event.preventDefault());
       const windowState = () =>
         send("window-state", { maximized: win.isMaximized() });
@@ -1759,8 +1838,7 @@ else {
             !launcher.starting &&
             !rooms.room &&
             !dirty && !worldDataDirty && !worldDataWriteBusy &&
-            !inspectorWindow.dirty) ||
-          process.env.DGN_GAME_HEADLESS
+            !inspectorWindow.dirty)
         ) {
           tracyProfiler.prepareExit();
           return;
@@ -1773,7 +1851,8 @@ else {
         });
       });
       win.once("ready-to-show", () => {
-        if (!process.env.DGN_GAME_HEADLESS) win.show();
+        windowReady = true;
+        showForeground();
       });
       nativeTheme.on("updated", emitTheme);
       await win.loadURL("app://game-toolkit/index.html");
@@ -1785,7 +1864,6 @@ else {
   app.on("window-all-closed", () => app.quit());
   app.on("before-quit", (event) => {
     if (worldDataWriteBusy) { event.preventDefault(); return; }
-    if (process.env.DGN_GAME_HEADLESS) inspectorWindow?.destroy();
   });
   app.on("will-quit", (event) => {
     if (!closing && launcher) {
@@ -1822,11 +1900,12 @@ else {
         }
         return failures;
       };
-      cleanup().then((failures) => {
+      cleanup().then(async (failures) => {
           if (failures.length) {
             dialog.showErrorBox("无法结束游戏会话", failures.join("\n") + "\n请先确认游戏和联机进程已退出，再重试关闭工具箱。");
             return;
           }
+          await unregisterForeground?.().catch(error => reportBackgroundError({method:"foreground.shutdown", message:error.message}));
           closing = true;
           // Do not re-enter Electron's quit sequence from its own microtask.
           setImmediate(() => app.quit());

@@ -2,7 +2,7 @@
 
 自有 Windows x64 进程内 DLL，复用已有的受控 `menu-name-helper.exe` 加载器。只用于本工具创建的自动联机客户端及其同进程重连，仍检查父 PID 和游戏 EXE。
 
-- Node 在打开新游戏前校验已验证 EXE 的 SHA-256，目前支持开发版 3.10.0.420447、3.10.0.436581、3.10.0.448891；版本登记统一来自 electron/supported-engines.json，构建网络助手时生成相同的校验集合。DLL 再从 Python 方法注册名、包装器指令和服务访问器动态解析地址，未编入游戏 RVA；结构不匹配时拒绝。
+- Node 在打开新游戏前校验已登记或可探测 EXE。标准 MCStudio 开发版目录中的未知构建会在实际进程内运行动态特征探测；通过后可用于本机自动入房，失败则停止原生操作。远程网络和独立隔离仍只使用 `electron/supported-engines.json` 中已验证的 SHA-256。DLL 从 Python 方法注册名、包装器指令和服务访问器动态解析地址，未编入游戏 RVA；结构不匹配时拒绝。
 - 临时改变进程内 OreUIDebugging 布尔值，不调用持久化选项 setter。原值在 seal 或 180 秒看门狗到期时恢复。
 - MinHook 仅在该游戏进程挂接 Winsock 函数。bind 只处理调用来源位于 HttpServer.WindowsDesktop.dll 的监听，将其重定向到本次分配的回环地址和端口。其他调用来源正常转发；accept/recv/closesocket 只限制此监听衍生的连接。
 - seal 后拒绝该调试通道的新连接，已有连接的后续读取返回 EOF；让 HttpServer 自己释放 socket，不在外部强制关闭仍由引擎持有的 socket。钩子留在本进程直到游戏退出，避免已有回调被卸载后跳入失效代码。

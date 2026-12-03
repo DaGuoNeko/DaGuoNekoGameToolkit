@@ -49,7 +49,7 @@ export function RoomsPage({ draft, onDraft }) {
     [games, setGames] = useState([]),
     [defaultGame, setDefaultGame] = useState(""),
     [gameHint, setGameHint] = useState(
-      "只列出已适配自动入房的开发版。不选则跟随存档配置。加入方仍用设置里的默认游戏程序。",
+      "只列出已验证远程联机的开发版。不选则跟随存档配置。加入方仍用设置里的默认游戏程序。",
     ),
     [error, setError] = useState(""),
     [notice, setNotice] = useState(""),
@@ -106,7 +106,7 @@ export function RoomsPage({ draft, onDraft }) {
             .then((found) => {
               if (!active) return;
               const supported = (found.games || []).filter(
-                (g) => g.engineProfile?.autoJoin,
+                (g) => g.engineProfile?.autoJoin && g.engineProfile?.remoteNetwork !== false,
               );
               setGames(supported);
               if (!supported.length)

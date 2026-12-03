@@ -15,6 +15,7 @@ test("engine profiles expose version and isolation capability without treating d
     "3.10.0.420447",
     "3.10.0.436581",
     "3.10.0.448891",
+    "3.10.0.467018",
   ]);
   assert.equal(
     profileForDigest(
@@ -29,8 +30,8 @@ test("engine profiles expose version and isolation capability without treating d
     false,
   );
   assert.equal(profileForDigest("unknown"), null);
-  const newest = profileForDigest("248421df4f3eb4fe1a232887385e0adebca2d545d5958d728b18585658c339d5");
-  assert.equal(newest.version, "3.10.0.448891");
+  const newest = profileForDigest("d6f90e5de02931ebd7150c7c0aca1fd296670b1e276207fd6976a0d71fd38787");
+  assert.equal(newest.version, "3.10.0.467018");
   assert.equal(newest.autoJoin, true);
   assert.equal(newest.isolatedHost, true);
   assert.equal(newest.isolatedClient, true);
@@ -82,4 +83,22 @@ test("engine identity ignores directory labels, invalidates replaced files and r
   assert.notEqual((await inspectEngine(exe)).digest, digest);
   await assert.rejects(inspectEngine("relative.exe"), /绝对路径/);
   await assert.rejects(inspectEngine(dir), /无效/);
+});
+test("unknown MCStudio builds use runtime auto-join probing without gaining isolation", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "dgn-adaptive-engine-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const exe = path.join(
+    root,
+    "MinecraftPE_Netease",
+    "3.11.0.500000",
+    "Minecraft.Windows.exe",
+  );
+  await fs.mkdir(path.dirname(exe), { recursive: true });
+  await fs.writeFile(exe, "future compatible build");
+  const result = await inspectEngine(exe);
+  assert.equal(result.version, "3.11.0.500000");
+  assert.equal(result.profile.adaptive, true);
+  assert.equal(result.profile.autoJoin, true);
+  assert.equal(result.profile.isolatedHost, false);
+  assert.equal(result.profile.remoteNetwork, false);
 });

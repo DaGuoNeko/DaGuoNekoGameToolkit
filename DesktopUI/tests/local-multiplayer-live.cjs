@@ -13,7 +13,9 @@ const {
 const { WorkspaceStore } = require("../electron/services.cjs");
 const { Profiles } = require("../electron/domains/profiles/profiles.cjs");
 const { WorldLibrary } = require("../electron/domains/worlds/worlds.cjs");
+const { initialLevel } = require("../electron/host-isolation.cjs");
 const { ModLibrary } = require("../electron/domains/profiles/mod-library.cjs");
+const { navigate } = require("./fixtures/navigation.cjs");
 const {
   isolatedEngineVersion,
 } = require("../electron/host-isolation-support.cjs");
@@ -94,6 +96,16 @@ const { artifactRoot, testResultsRoot } = require("./fixtures/artifacts.cjs");
       seed: value,
       worldType: 2,
     });
+    if (label === "B") {
+      const save = worlds.location(world.id);
+      await fs.mkdir(save);
+      await fs.writeFile(path.join(save, "level.dat"), initialLevel({
+        world_name: world.name,
+        world_seed: value,
+        world_type: 2,
+        game_mode: 1,
+      }));
+    }
     cases.push({
       label,
       value,
@@ -273,6 +285,23 @@ const { artifactRoot, testResultsRoot } = require("./fixtures/artifacts.cjs");
       })
     ).client.sessionId;
     await record("host-A-ready", await read(cases[0].hostId));
+    const beforeClone = await ready(cases[0].hostId);
+    const { world: clone } = await call("clone_world", {
+      instanceId: status.instanceId,
+      requestId: "clone-B-" + nonce,
+      confirmed: true,
+      worldId: cases[1].worldId,
+      profileId: cases[1].profileId,
+      name: "Local acceptance B clone " + nonce,
+    });
+    assert.notEqual(clone.id, cases[1].worldId);
+    cases[1].worldId = clone.id;
+    cases[1].worldName = clone.name;
+    const { generation, gamePid } = await ready(cases[0].hostId);
+    assert.equal(generation, beforeClone.generation);
+    assert.equal(gamePid, beforeClone.gamePid);
+    assert.equal((await read(cases[0].hostId)).value, 101);
+    await record("host-A-survived-clone", { generation, gamePid });
     const selected = catalog.mods.find(
       (m) =>
         path.resolve(m.path).toLowerCase() === cases[1].project.toLowerCase(),
@@ -293,11 +322,24 @@ const { artifactRoot, testResultsRoot } = require("./fixtures/artifacts.cjs");
       assert.equal(r.owner, c.label);
       assert.equal(r.value, c.value);
     }
+    if (process.env.DGN_LIVE_HOSTS_ONLY === "1") {
+      await code(cases[1].hostId, "import serverlevel\n_result=serverlevel.save_game_data()", "server");
+      await call("close_client", { sessionId: cases[1].hostId, confirmed: true });
+      assert.equal((await clients()).find(c => c.sessionId === cases[1].hostId).running, false);
+      const surviving = await ready(cases[0].hostId);
+      assert.equal(surviving.generation, beforeClone.generation);
+      assert.equal(surviving.gamePid, beforeClone.gamePid);
+      assert.equal((await read(cases[0].hostId)).value, 101);
+      await record("host-A-survived-B-stop", { gamePid: surviving.gamePid, generation: surviving.generation });
+      report.passed = true;
+      return;
+    }
     // A changed global selection must not replace either running host's build.
     const unregistered = path.join(root, "unregistered.exe");
     await fs.writeFile(unregistered, "not executed");
     await ipc("settings.update", {GamePath:unregistered});
     // UI selection for A and the public MCP hostSessionId route for B.
+    await navigate(page, "控制台");
     await page
       .getByRole("button", { name: "启动联机客户端", exact: true })
       .click();
@@ -387,27 +429,27 @@ const { artifactRoot, testResultsRoot } = require("./fixtures/artifacts.cjs");
       assert.equal(guest.value, c.label === "A" ? 1111 : 202);
       report.afterReload.push({ label: c.label, host, guest });
     }
-    // Closing A's guest and host must leave B's actual connection usable.
+    // 关闭测试副本后，先启动的主机和来宾仍能执行游戏内读回。
     await call("close_client", {
-      sessionId: cases[0].guestId,
+      sessionId: cases[1].guestId,
       confirmed: true,
     });
     await code(
-      cases[0].hostId,
+      cases[1].hostId,
       "import serverlevel\n_result=serverlevel.save_game_data()",
       "server",
     );
-    await call("close_client", { sessionId: cases[0].hostId, confirmed: true });
+    await call("close_client", { sessionId: cases[1].hostId, confirmed: true });
     await wait(2000);
-    const bGuest = await read(cases[1].guestId);
-    assert.equal(bGuest.owner, "B");
-    assert.equal(bGuest.value, 202);
-    report.survivingBPlayers = await code(
-      cases[1].hostId,
+    const aGuest = await read(cases[0].guestId);
+    assert.equal(aGuest.owner, "A");
+    assert.equal(aGuest.value, 1111);
+    report.survivingAPlayers = await code(
+      cases[0].hostId,
       "import mod.server.extraServerApi as api\n_result=[api.GetEngineCompFactory().CreateName(p).GetName() for p in api.GetPlayerList()]",
       "server",
     );
-    assert(report.survivingBPlayers.includes(cases[1].guestName));
+    assert(report.survivingAPlayers.includes(cases[0].guestName));
     await page.screenshot({ path: path.join(root, "toolbox.png") });
     report.passed = true;
     await record(

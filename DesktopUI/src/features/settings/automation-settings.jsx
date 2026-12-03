@@ -43,6 +43,9 @@ export function AutomationSettings({ settings, save, report }) {
           : "已关闭"}
       </p>
       <p className="muted break-all">
+        实例数据目录：{status?.dataDirectory || "读取中…"}
+      </p>
+      <p className="muted break-all">
         stdio 服务：{status?.serverFile || "读取中…"}
       </p>
       <p className="muted">

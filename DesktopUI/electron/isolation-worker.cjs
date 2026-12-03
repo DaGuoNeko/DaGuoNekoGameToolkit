@@ -11,6 +11,7 @@ let api,
   kernel,
   info = {},
   mutex,
+  saveLock,
   owner,
   timer,
   deadline,
@@ -22,6 +23,7 @@ function finish(code = 0, error) {
   clearInterval(timer);
   clearTimeout(deadline);
   if (info.process) api.close(info);
+  if (saveLock) kernel.close(saveLock);
   if (mutex) api.release(mutex);
   if (owner) kernel.close(owner);
   send({ type: "exit", code, error });
@@ -33,7 +35,7 @@ listen((message) => {
     if (message.type === "init") {
       if (initialized) throw Error("重复初始化隔离服务");
       initialized = true;
-      const { runtime, lockName, worldLock, ownerPid } = message;
+      const { runtime, lockName, worldLock, holdWorldLock, ownerPid } = message;
       const koffi = require(path.join(runtime, "native/koffi.node"));
       const lib = koffi.load(
         path.join(runtime, "native/dgn-host-isolation.dll"),
@@ -88,7 +90,25 @@ listen((message) => {
         );
       if (worldLock && !api.free(worldLock))
         throw Error("此存档仍被其他游戏占用，请先在该游戏中保存并退出");
-      deadline = setTimeout(() => finish(-1, "隔离启动准备超时"), 120000);
+      if (worldLock && holdWorldLock) {
+        const fs = require("node:fs");
+        const db = fs.lstatSync(path.dirname(worldLock), { throwIfNoEntry: false });
+        if (db) {
+          const existing = fs.lstatSync(worldLock, { throwIfNoEntry: false });
+          if (!db.isDirectory() || db.isSymbolicLink() || (existing && (!existing.isFile() || existing.isSymbolicLink())))
+            throw Error("存档数据库锁路径无效");
+          // 仅共享读权限。缺失的 LOCK 用临时句柄创建，关闭时由系统删除。
+          const openFile = k32.func("CreateFileW", "void *", ["str16", "uint32_t", "uint32_t", "void *", "uint32_t", "uint32_t", "void *"]);
+          const access = existing ? 0xc0000000 : 0xc0010000;
+          const flags = existing ? 0x00200000 : 0x04200100;
+          const handle = openFile(worldLock, access, 1, null, existing ? 3 : 1, flags, null);
+          if (!handle || BigInt.asUintN(64, koffi.address(handle)) === 0xffffffffffffffffn)
+            throw Error("无法在操作期间锁定存档数据库，请确认游戏已保存并退出");
+          saveLock = handle;
+        }
+      }
+      if (!holdWorldLock)
+        deadline = setTimeout(() => finish(-1, "隔离启动准备超时"), 120000);
       timer = setInterval(() => {
         try {
           if (kernel.wait(owner, 0) !== 0x102)
@@ -101,7 +121,7 @@ listen((message) => {
           finish(-1, e.message);
         }
       }, 100);
-      send({ type: "reserved" });
+      send({ type: "reserved", worldLockHeld: !!saveLock });
     } else if (message.type === "launch") {
       if (!api || info.process) throw Error("无效隔离启动状态");
       const env = environmentBlock(message.env);

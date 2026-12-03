@@ -17,6 +17,12 @@ async function checkEngine(file) {
     );
   return engine;
 }
+async function checkNetworkEngine(file) {
+  const engine = await checkEngine(file);
+  if (engine.profile?.adaptive)
+    throw Error("远程联机仍需使用已登记的游戏版本；新版本可先用于本机自动联机探测");
+  return engine;
+}
 async function reservePort() {
   return new Promise((resolve, reject) => {
     const server = net.createServer();
@@ -104,4 +110,10 @@ async function windowCall(runtime, worker, pid, mode, exec = execFile) {
   }
   return r;
 }
-module.exports = { checkEngine, reservePort, nativeCall, windowCall };
+module.exports = {
+  checkEngine,
+  checkNetworkEngine,
+  reservePort,
+  nativeCall,
+  windowCall,
+};

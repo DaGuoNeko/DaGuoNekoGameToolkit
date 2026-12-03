@@ -19,5 +19,12 @@
     "isolatedHost": true,
     "isolatedClient": true,
     "label": "自动入房、独立主机与来宾已验证"
+  },
+  "d6f90e5de02931ebd7150c7c0aca1fd296670b1e276207fd6976a0d71fd38787": {
+    "version": "3.10.0.467018",
+    "autoJoin": true,
+    "isolatedHost": true,
+    "isolatedClient": true,
+    "label": "自动入房、独立主机与来宾已验证"
   }
 }

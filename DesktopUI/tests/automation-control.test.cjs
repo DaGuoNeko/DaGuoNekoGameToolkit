@@ -33,6 +33,25 @@ test("readiness refuses assertions and unknown UI without blocking on game code;
   f.r.inspectWindow=async()=>{f.b.connectionGeneration++;return f.native;};
   assert.equal(json(await f.r.call("client_readiness",{sessionId:"s",generation:1})).ready,false);
 });
+test("stale generation rejects code and readiness with a warning and never dispatches game code", async () => {
+  const f = fixture(), events = [];
+  const {DebugController} = require("../electron/debug/controller.cjs");
+  f.r.debug.session = DebugController.prototype.session.bind({
+    server:{getSnapshot:() => ({sessions:[f.b]})}, registrations:new Set([f.b.registrationId]),
+  });
+  f.r.onError = event => events.push(event);
+  const stale = e => e.code === "STALE_GENERATION" && e.details.code === e.code && e.details.sessionId === "s";
+  const args = {sessionId:"s", generation:20};
+  await assert.rejects(f.r.call("execute_client_code", {...args, side:"client", code:"_result=None"}), stale);
+  await assert.rejects(f.r.call("client_readiness", args), stale);
+  f.r.inspectWindow = async () => { f.b.connectionGeneration++; return f.native; };
+  await assert.rejects(f.r.call("client_readiness", {...args, generation:1}), stale);
+  assert.equal(f.calls(), 0);
+  assert.equal(events.length, 3);
+  assert(events.every(e => e.level === "warning" && e.code === "STALE_GENERATION"));
+  assert.equal(events[0].message, "STALE_GENERATION");
+});
+
 test("repeated assertions warn but explicit one-shot ignore remains available",async()=>{
   const f=fixture();
   f.native.assertions=[{id:"first",pid:20,text:"Stream doesn't have enough charaters remaining to be a valid PNG!",ignore:{enabled:true}}];
@@ -120,9 +139,15 @@ test("per-session writes reject overlap; target identity is checked after asynch
   f.r.captureWindow=()=>new Promise(resolve=>{release=()=>resolve({data:Buffer.from("image"),width:800,height:500});});
   const pending=f.r.call("capture_client_window",{sessionId:"s",generation:1});
   while(!release)await new Promise(r=>setImmediate(r));
-  await assert.rejects(f.r.call("execute_client_code",{sessionId:"s",generation:1,side:"client",code:"_result=1"}),/CLIENT_BUSY/);
+  const args={sessionId:"s",generation:1,side:"client",code:"_result=1"};
+  for(let i=0;i<2;i++) await assert.rejects(f.r.call("execute_client_code",args), e=>e.details.code==="CLIENT_BUSY");
+  f.r.sessions.workers.push({...f.worker,session:{...f.worker.session,id:"other",pid:11,bridgeRegistrationId:"other"}});
+  f.r.debug.snapshot=()=>({sessions:[f.b,{...f.b,mcdkPid:11,registrationId:"other"}]});
+  await f.r.call("execute_client_code",{...args,sessionId:"other"});
   f.b.minecraftPid=999;release();await assert.rejects(pending,/WORLD_CHANGED/);
-  assert.equal(f.calls(),0);
+  await assert.rejects(f.r.call("execute_client_code",{...args,generation:0}),/stale/);
+  await f.r.call("execute_client_code",args);
+  assert.equal(f.calls(),2);
 });
 test("native capture refuses unavailable or minimized windows before probing",async()=>{
   const f=fixture();
@@ -158,4 +183,18 @@ test("real Windows hidden assertion accepts English and Chinese Ignore accelerat
   await assert.rejects(captureWindow(path.resolve("runtime"),worker,bridge,bogus),/CAPTURE_TARGET_CHANGED/);
   await assert.rejects(captureWindow(path.resolve("runtime"),{...worker,session:{pid:process.ppid}},bridge,bogus),/OWNERSHIP/);
   await assert.rejects(inspectWindow(path.resolve("runtime"),worker,bridge,disabled.assertions[0].id),/UNSUPPORTED/);
+});
+
+test("MCP archive operations can overlap while an in-flight requestId is reused", async () => {
+  const {r}=fixture(), calls=[]; let release;
+  const gate=new Promise(resolve=>{release=resolve});
+  r.worlds={async importWorld(_,name){calls.push(name);if(name==="A")await gate;return {name};}};
+  const a={instanceId:r.instanceId,requestId:"a",name:"A",source:"C:/fixture.mcworld",confirmed:true};
+  const first=r.call("import_world",a), retry=r.call("import_world",a);
+  try {
+    const other=await r.call("clone_world",{instanceId:r.instanceId,requestId:"b",name:"B",worldId:"idle",confirmed:true});
+    assert.equal(json(other).world.name,"B");
+    assert.deepEqual(calls,["A","B"]);
+  } finally {release();}
+  assert.deepEqual(await first,await retry);
 });

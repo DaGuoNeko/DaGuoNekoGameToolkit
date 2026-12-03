@@ -6,12 +6,13 @@ function fixture() {
   const game = "C:\\dgn-fixture\\Minecraft.Windows.exe";
   const workers = [1, 2].map((n) => ({
     session: {
-      running: true,
+      running: true, startedAt: new Date(1000).toISOString(), isolationRoot: "fixture", actualWorldPath: "C:/saves/world" + n,
       worldId: "world" + n,
       storageMode: "isolated",
       pid: 100 + n,
       bridgeRegistrationId: "reg" + n,
     },
+    observedGame: { registrationId: "reg"+n, pid: 200+n, observedAt: 2000 },
     sourceSnapshot: { config: { game_executable_path: game } },
   }));
   const sessions = {
@@ -27,7 +28,7 @@ function fixture() {
       }),
     },
   };
-  const processes = [201, 202].map((pid) => ({ pid, path: game }));
+  const processes = [201, 202].map((pid) => ({ pid, path: game, parentPid: pid-100, createdMs: 1500 }));
   return {
     sessions,
     processes,
@@ -44,7 +45,7 @@ test("world mutation permits other isolated hosts but rejects any active target"
   );
   sessions.workers[1].session.running = false;
   inventory.conflicts = async () => [
-    { pid: 201, path: "C:\\dgn-fixture\\Minecraft.Windows.exe" },
+    { pid: 201, parentPid: 101, createdMs: 1500, path: "C:\\dgn-fixture\\Minecraft.Windows.exe" },
   ];
   await assertWorldMutation(sessions, inventory, ["world2"]);
 });
@@ -86,4 +87,42 @@ test("world mutation rechecks lifecycle after asynchronous process inventory", a
     assertWorldMutation(sessions, inventory, ["idle"]),
     /正在启动或停止/,
   );
+});
+
+test("independent leases tolerate external games but never overlap an active world", async () => {
+  const {sessions, inventory, processes} = fixture();
+  const resource = {operation:"import", source:"C:/idle", target:"C:/library/new", lease:{worldLockHeld:true}};
+  processes.push({pid:999, path:processes[0].path});
+  await assertWorldMutation(sessions,inventory,[],resource);
+  await assert.rejects(assertWorldMutation(sessions,inventory,[],{...resource, lease:{worldLockHeld:false}}), {code:"WORLD_BUSY", blockingPid:999});
+  await assert.rejects(assertWorldMutation(sessions,inventory,[],{...resource, lease:{active:false, worldLockHeld:false}}), /锁已释放/);
+  for (const source of ["C:/saves", "C:/saves/world1/db"])
+    await assert.rejects(assertWorldMutation(sessions,inventory,[],{...resource,source}), /重叠/);
+  processes.pop();
+  sessions.bridge.snapshot = () => ({sessions:[]});
+  await assertWorldMutation(sessions,inventory,["idle"]);
+  processes[0].createdMs = 2500;
+  await assert.rejects(assertWorldMutation(sessions,inventory,["idle"]), {code:"WORLD_BUSY", blockingPid:201});
+});
+
+test("startup and teardown guard both physical paths, including a stopped worker still releasing its world", async () => {
+  const {sessions, inventory} = fixture();
+  const target = {operation:"clone", source:"C:/idle", target:"C:/library/new", lease:{worldLockHeld:true}};
+  sessions.starting = true;
+  sessions.startingWorld = {worldId:"third", actualWorldPath:"C:/third"};
+  await assertWorldMutation(sessions, inventory, [], target);
+  await assert.rejects(assertWorldMutation(sessions, inventory, ["third"], target), {code:"WORLD_BUSY"});
+  for (const patch of [{source:"C:/third/db"}, {target:"C:/third"}])
+    await assert.rejects(assertWorldMutation(sessions, inventory, [], {...target, ...patch}), /重叠/);
+  sessions.startingWorld = {worldId:null};
+  await assert.rejects(assertWorldMutation(sessions, inventory, [], target), {code:"WORLD_BUSY"});
+  sessions.starting = false;
+  sessions.stopping = true;
+  const w = sessions.workers[0];
+  w.session.running = false;
+  w.stopping = Promise.resolve();
+  await assertWorldMutation(sessions, inventory, [], target);
+  await assert.rejects(assertWorldMutation(sessions, inventory, [], {...target, source:w.session.actualWorldPath}), /重叠/);
+  w.session.storageMode = "shared";
+  await assert.rejects(assertWorldMutation(sessions, inventory, [], target), /共享模式/);
 });

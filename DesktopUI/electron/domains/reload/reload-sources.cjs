@@ -167,6 +167,10 @@ class ReloadSources {
   async restart(context) {
     if (context.confirmed !== true)
       throw Error("请先保存游戏进度，并确认按最新配置重启");
+    const worldId = this.target(context).worker?.session.worldId;
+    return this.sessions.enqueueStart(worldId, () => this.restartPrepared(context));
+  }
+  async restartPrepared(context) {
     if (this.busy || this.sessions.starting || this.sessions.stopping)
       throw Error("已有启动、停止或重启操作，请等待完成");
     this.busy = true;
@@ -196,6 +200,11 @@ class ReloadSources {
       const world = await this.sessions.worlds.inspect(latest.world);
       if (!world.present || !world.ready || world.deleted)
         throw Error("目标存档不可用，请先恢复存档目录");
+      await this.sessions.previewWorld(worker.session.worldId, {
+        sessionId: worker.session.id,
+        snapshot: latest.snapshot,
+        config: latest.config,
+      });
       if (
         latest.token !== context.token ||
         (await this.latest(worker)).token !== context.token

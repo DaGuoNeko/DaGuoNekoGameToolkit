@@ -81,7 +81,7 @@ class AutomationBridge {
           this.onError({ method: "mcp.request", message: error.message || String(error) });
         if (!res.writableEnded && !res.destroyed) {
           res.statusCode = 400;
-          res.end(JSON.stringify({ error: error.message }));
+          res.end(JSON.stringify({ error: error.message, details:error.details }));
         }
       });
       this.pending.add(operation);

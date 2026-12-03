@@ -1,7 +1,7 @@
 // 只读解码：保留大整数、原始类型和未知扩展，不执行存档内容。
 const MAX_BYTES = 16 * 1024 * 1024;
-function reader(bytes, little = true) {
-  if (!Buffer.isBuffer(bytes) || bytes.length > MAX_BYTES) throw Error("数据记录超过 16 MiB 或格式无效");
+function reader(bytes, little = true, maxBytes = MAX_BYTES) {
+  if (!Buffer.isBuffer(bytes) || bytes.length > maxBytes) throw Error(`数据记录超过 ${maxBytes / 1024 ** 2} MiB 或格式无效`);
   let offset = 0, nodes = 0;
   const take = size => {
     if (!Number.isInteger(size) || size < 0 || offset + size > bytes.length) throw Error("数据长度越界");
@@ -78,8 +78,8 @@ function decodeMessagePack(bytes, { binaryText = false, types = {}, path = "", n
   return value;
 }
 
-function parseNbtRecord(bytes, { little = true, worldScript = false, capture = false } = {}) {
-  const r = reader(bytes, little), types = {}, warnings = [], nodes = {}, scripts = {};
+function parseNbtRecord(bytes, { little = true, worldScript = false, capture = false, maxBytes, rawByteArrays = false } = {}) {
+  const r = reader(bytes, little, maxBytes), types = {}, warnings = [], nodes = {}, scripts = {};
   const names = ["end", "byte", "short", "int", "long", "float", "double", "byteArray", "string", "list", "compound", "intArray", "longArray"];
   const name = () => r.text(r.number(2));
   function value(type, path, depth, parent) {
@@ -94,7 +94,10 @@ function parseNbtRecord(bytes, { little = true, worldScript = false, capture = f
     if (type <= 3) return r.number(2 ** (type - 1), true);
     if (type === 4) return r.long(true);
     if (type === 5 || type === 6) return r.number(type === 5 ? 4 : 8, false, true);
-    if (type === 7) return { $binary: r.buffer(r.number(4, true)).toString("base64") };
+    if (type === 7) {
+      const raw = r.buffer(r.number(4, true));
+      return rawByteArrays ? raw : { $binary: raw.toString("base64") };
+    }
     if (type === 8) {
       const script = little && path.endsWith("/scriptData");
       const extended = script && (worldScript || parent?.saveLongString === 1);
