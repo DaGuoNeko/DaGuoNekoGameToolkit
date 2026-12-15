@@ -198,6 +198,21 @@ test("removing several skins deletes only those drafts", async (t) => {
   assert.equal((await skins.remove(second.skin.id)).items.length, 0);
 });
 
+test("non-default NPC slots use their own image and reject nonexistent slots without losing a draft", async t => {
+  const { skins } = await workspace(t);
+  const identifier = "customnpc:angel_dlcnpc";
+  const target = skins.targets().find(row => row.identifier === identifier);
+  assert(target.slots.includes("wea"));
+  assert(target.animations.length && target.animations[0].name);
+  const args = {name:"fixture", author:"fixture", targetIdentifier:identifier, textureSlot:"wea"};
+  const { skin } = await skins.create(args);
+  const texture = require("../shared/skins/npc-slot-textures.json")[identifier].wea;
+  assert.equal(await skins.image(skin.id), texture);
+  await assert.rejects(skins.create({...args, textureSlot:"unknown"}), /槽位/);
+  await assert.rejects(skins.update(skin.id,{textureSlot:"unknown"}), /槽位/);
+  assert.equal(await skins.image(skin.id), texture);
+});
+
 test("a new non-human skin starts from that model's texture", async (t) => {
   const { skins } = await workspace(t);
   const created = await skins.create({

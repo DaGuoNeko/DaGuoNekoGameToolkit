@@ -90,13 +90,39 @@ test("a new model stays in the toolbox and can create a blank texture", async ()
     assert.equal(bytes.readUInt32BE(20), 16);
     const models = await listModels(sample.library, studio);
     assert.ok(models.models.some(item => item.path === created.path && item.draft));
-    await deleteModel(sample.library, created.path, studio);
+    const listedFile = models.models.find(item=>item.path===created.path);
+    assert.equal(listedFile.geometryCount,1);
+    await assert.rejects(deleteModel(sample.library,created.path,studio,"outdated"),/已变化/);
+    const deleted = await deleteModel(sample.library, created.path, studio, listedFile.revision);
+    assert.ok((await fs.stat(deleted.backup)).size);
+    assert.deepEqual(await fs.readFile(texture.path),bytes);
     await assert.rejects(readGeometry(sample.library, created.path, null, studio));
     const stamped = await createModel({ identifier: "geometry.keep_id" }, studio);
     const geometry = await readGeometry(sample.library, stamped.path, null, studio);
     const bones = geometry.geometries[0].bones.map(bone => ({ ...bone, cubes: (bone.cubes || []).map(cube => ({ ...cube, dgnId: "c1" })) }));
-    await saveGeometry(sample.library, { path: stamped.path, identifier: stamped.identifier, bones }, null, studio);
+    await saveGeometry(sample.library, { path: stamped.path, revision: geometry.revision, identifier: stamped.identifier, bones }, null, studio);
     assert.equal((await fs.readFile(stamped.path, "utf8")).includes("dgnId"), false);
+  } finally { await sample.cleanup(); }
+});
+
+test("a second geometry save cannot overwrite the winning revision or a changed source", async () => {
+  const sample = await fixture();
+  try {
+    const { library, geo } = sample;
+    const before = await fs.readFile(geo);
+    const doc = await readGeometry(library, geo);
+    const args = { path: geo, identifier: "geometry.demo", bones: doc.geometries[0].bones };
+    await assert.rejects(saveGeometry(library, args), /已变化/);
+    const saves = await Promise.allSettled([16, 32].map(textureWidth =>
+      saveGeometry(library, { ...args, textureWidth, revision: doc.revision })));
+    assert.equal(saves.filter(row => row.status === "fulfilled").length, 1);
+    const latest = await readGeometry(library, geo);
+    assert.equal(latest.revision, saves.find(row => row.status === "fulfilled").value.revision);
+    assert.deepEqual(await fs.readFile(geo + ".bak"), before);
+    await fs.appendFile(geo, "\n// external");
+    await assert.rejects(saveGeometry(library, { ...args, revision: latest.revision }), /已变化/);
+    assert.match(await fs.readFile(geo, "utf8"), /external$/);
+    assert.deepEqual(await fs.readFile(geo + ".bak"), before);
   } finally { await sample.cleanup(); }
 });
 
@@ -106,7 +132,7 @@ test("geometry cube edits write back to the same identifier", async () => {
     const read = await readGeometry(sample.library, sample.geo);
     const bones = read.geometries[0].bones;
     bones[0].cubes[0].size = [2, 3, 4];
-    await saveGeometry(sample.library, { path: sample.geo, identifier: "geometry.demo", bones, textureWidth: 64, textureHeight: 32 });
+    await saveGeometry(sample.library, { path: sample.geo, revision: read.revision, identifier: "geometry.demo", bones, textureWidth: 64, textureHeight: 32 });
     const again = await readGeometry(sample.library, sample.geo);
     assert.deepEqual(again.geometries[0].bones[0].cubes[0].size, [2, 3, 4]);
     assert.equal(again.geometries[0].textureHeight, 32);

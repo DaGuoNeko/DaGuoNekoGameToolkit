@@ -340,6 +340,83 @@ function setMeshFaceTexture(bones, boneName, faceIndex, path) {
   });
 }
 
+// 保留焊接关系，面级 UV 在接缝处使用独立索引，避免带动相邻面。
+function editMeshFace(bones, boneName, index, operation) {
+  return withMesh(bones, boneName, ({poly_mesh:mesh,dgn_mesh_welds:welds}) => {
+    const poly = mesh.polys[index];
+    if (!Number.isInteger(index) || !poly) throw Error("网格面不存在");
+    if (operation === "triangulate") {
+      if (poly.length !== 4) throw Error("只能拆分四边面");
+      const [a,b,c,d] = poly;
+      mesh.polys.splice(index,1,[a,b,c],[a,c,d]);
+      if (mesh.face_textures) mesh.face_textures.splice(index,0,mesh.face_textures[index]);
+    } else if (operation === "joinTriangles") {
+      if (poly.length !== 3) throw Error("只能合并相邻三角面");
+      const adjacent = [];
+      for (let i=0;i<3;i++) {
+        const a=poly[i], b=poly[(i+1)%3];
+        mesh.polys.forEach((other,j)=>{
+          if (j === index || other.length !== 3) return;
+          const k=other.indexOf(b);
+          if (k<0 || other[(k+1)%3]!==a) return;
+          if (mesh.face_textures?.[j] !== mesh.face_textures?.[index]) return;
+          adjacent.push({j,quad:[a,other[(k+2)%3],b,poly[(i+2)%3]]});
+        });
+      }
+      if (adjacent.length !== 1) throw Error("需要唯一共边、朝向一致且材质与 UV 连续的相邻三角面");
+      const {j,quad}=adjacent[0];
+      if (new Set(quad.map(v=>welds[v])).size !== 4) throw Error("合并会产生重叠顶点");
+      const points=quad.map(v=>mesh.positions[v]);
+      const normals=points.map((point,i)=>{
+        const u=point.map((n,k)=>points[(i+1)%4][k]-n), v=point.map((n,k)=>points[(i+3)%4][k]-n);
+        return u.map((_,k)=>u[(k+1)%3]*v[(k+2)%3]-u[(k+2)%3]*v[(k+1)%3]);
+      });
+      const dot=(a,b)=>a.reduce((sum,value,i)=>sum+value*b[i],0);
+      if (normals.some(n=>dot(n,normals[0])<=0 || dot(n,normals[0]) < 0.999999*Math.hypot(...n)*Math.hypot(...normals[0])))
+        throw Error("仅支持合并共面的凸四边形");
+      const start = quad.indexOf(mesh.polys[Math.min(index,j)][0]);
+      mesh.polys[Math.min(index,j)]=quad.slice(start).concat(quad.slice(0,start));
+      mesh.polys.splice(Math.max(index,j),1);
+      mesh.face_textures?.splice(Math.max(index,j),1);
+    } else if (operation === "reverse") {
+      poly.reverse();
+    } else if (["rotateUv","mirrorUv","flipV","scaleUp","scaleDown"].includes(operation)) {
+      const other = new Set(mesh.polys.flatMap((face,i) => i === index ? [] : face));
+      const coords = poly.map(i => mesh.uvs[i]);
+      const bounds = [0,1].map(axis => {
+        const values = coords.map(point => point[axis]);
+        return (Math.min(...values) + Math.max(...values)) / 2;
+      });
+      const [u0,v0] = bounds;
+      mesh.polys[index] = poly.map((i,corner) => {
+        const [u,v] = coords[corner];
+        const factor = operation === "scaleUp" ? 2 : 0.5;
+        const next = operation === "mirrorUv" ? [2*u0-u,v] : operation === "flipV" ? [u,2*v0-v]
+          : operation === "rotateUv" ? [u0-v+v0,v0+u-u0] : [u0+(u-u0)*factor,v0+(v-v0)*factor];
+        if (!other.has(i)) { mesh.uvs[i] = next; return i; }
+        mesh.positions.push(mesh.positions[i].slice());
+        welds.push(welds[i]);
+        return mesh.uvs.push(next)-1;
+      });
+    } else throw Error("未知网格面操作");
+    return normalizeMesh(mesh,welds);
+  });
+}
+
+function appendMesh(parent, next) {
+  if (!parent.poly_mesh) return next;
+  const current = normalizeMesh(parent.poly_mesh, parent.dgn_mesh_welds);
+  const a = current.poly_mesh, b = next.poly_mesh;
+  const offset = a.positions.length;
+  const weldOffset = Math.max(-1,...current.dgn_mesh_welds) + 1;
+  const textures = mesh => mesh.face_textures || mesh.polys.map(()=>"");
+  return normalizeMesh({
+    normalized_uvs:false, positions:[...a.positions,...b.positions], uvs:[...a.uvs,...b.uvs],
+    polys:[...a.polys,...b.polys.map(face=>face.map(i=>i+offset))],
+    face_textures:[...textures(a),...textures(b)],
+  },[...current.dgn_mesh_welds,...next.dgn_mesh_welds.map(w=>w+weldOffset)]);
+}
+
 function bbMesh(mesh, welds, pivot = [0, 0, 0]) {
   const data = normalizeMesh(mesh, welds);
   if (!data.poly_mesh.positions.length) throw Error("空网格不能导出");
@@ -369,22 +446,34 @@ function readBbMesh(element, pivot = [0, 0, 0], textureKey = null) {
     return [origin[0] - Number(value[0]), origin[1] + Number(value[1]), origin[2] + Number(value[2])];
   });
   const uvs = positions.map(() => null);
+  const seams = new Map();
+  const welds = element.dgn_mesh_welds == null ? positions.map((_,i)=>i) : element.dgn_mesh_welds.slice();
+  if (!Array.isArray(welds) || welds.length !== positions.length) throw Error("网格焊接数据无效");
   const faceTextures = [];
   const polys = Object.values(element.faces || {}).map(face => {
     if (!Array.isArray(face?.vertices)) throw Error("网格面顶点无效");
-    face.vertices.forEach(id => {
+    if (new Set(face.vertices).size !== face.vertices.length) throw Error("网格面顶点无效");
+    return face.vertices.map(id => {
       const uv = face.uv?.[id] || [0, 0];
       const at = indexOf.get(id);
       if (at === undefined || !Array.isArray(uv) || uv.length < 2) throw Error("网格面顶点无效");
       const point = uv.slice(0, 2).map(value => round(value, 8192));
-      if (uvs[at] && (uvs[at][0] !== point[0] || uvs[at][1] !== point[1])) throw Error("网格顶点的 UV 不一致");
-      uvs[at] = point;
+      const key = [at,...point].join(",");
+      if (seams.has(key)) return seams.get(key);
+      const slot = uvs[at] ? positions.length : at;
+      if (slot !== at) {
+        if (positions.length >= 256) throw Error("UV 接缝拆分后网格顶点超过 256");
+        positions.push(positions[at].slice());
+        welds.push(welds[at]);
+      }
+      uvs[slot] = point;
+      seams.set(key,slot);
+      return slot;
     });
-    return face.vertices.map(id => indexOf.get(id));
   });
   Object.values(element.faces || {}).forEach(face => faceTextures.push(textureKey ? textureKey(face) || "" : ""));
   for (let index = 0; index < uvs.length; index += 1) if (!uvs[index]) uvs[index] = [0, 0];
-  return normalizeMesh({ normalized_uvs: false, positions, uvs, polys, face_textures: faceTextures }, element.dgn_mesh_welds);
+  return normalizeMesh({ normalized_uvs: false, positions, uvs, polys, face_textures: faceTextures }, welds);
 }
 
-module.exports = { convertCubeToMesh, createMesh, addMeshVertex, addMeshFace, removeMeshFace, removeMeshVertex, subdivideMeshFace, setMeshFaceTexture, moveMeshVertex, setMeshVertex, removeMesh, weldPoint, normalizeMesh, bbMesh, readBbMesh };
+module.exports = { editMeshFace, appendMesh, convertCubeToMesh, createMesh, addMeshVertex, addMeshFace, removeMeshFace, removeMeshVertex, subdivideMeshFace, setMeshFaceTexture, moveMeshVertex, setMeshVertex, removeMesh, weldPoint, normalizeMesh, bbMesh, readBbMesh };

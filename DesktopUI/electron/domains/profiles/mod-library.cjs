@@ -208,7 +208,7 @@ class ModLibrary {
       return this.write(value, revision);
     });
   }
-  remove(id, revision) {
+  remove(id, revision, checkActive = () => {}) {
     return this.run(() =>
       this.profiles.run(async () => {
         const value = await this.read();
@@ -216,6 +216,7 @@ class ModLibrary {
           throw Error("模组库已变化，请刷新后重试");
         const mod = value.data.mods.find((m) => m.id === id);
         if (!mod) throw Error("模组已从库中移除，请刷新");
+        checkActive(mod.path);
         await this.store.queue;
         await Promise.all([...this.store.projectQueues.values()]);
         const plans = [];
@@ -240,6 +241,7 @@ class ModLibrary {
             });
         }
         const changes = [];
+        checkActive(mod.path);
         try {
           for (const { snapshot, raw, count } of plans) {
             // Use the store directly inside the profile transaction: only remove

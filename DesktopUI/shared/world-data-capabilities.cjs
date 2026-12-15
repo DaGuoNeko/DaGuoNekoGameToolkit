@@ -5,14 +5,14 @@ const definitions = {
   library: { name: "前置指令库", scripts: ["DAGUOMIAO_API_MODScripts/modMain.py", "DAGUOMIAO_API_MODScripts/DAGUOMIAO_API_MODServerSystem/CommandLibrary.py"], kinds: ["library"] },
   attributes: { name: "自定义属性", scripts: ["custom_attrScripts/modMain.py", "custom_attrScripts/custom_attrServerSystem/custom_attrServerSystem.py"], kinds: ["attributes"] },
 };
-function detectCapabilities(packs, bindings) {
+function detectCapabilities(packs, bindings, source = "world_behavior_packs.json") {
   return Object.fromEntries(Object.entries(definitions).map(([id, definition]) => {
     const candidates = packs.filter(pack => pack.kind === "behavior" && definition.scripts.every(file => pack.assets?.some(asset => asset.relative === file && asset.size > 0)));
     const enabled = candidates.filter(pack => bindings?.some(binding => binding.pack_id?.toLowerCase() === pack.id && JSON.stringify(binding.version) === JSON.stringify(pack.version)));
     const ambiguous = enabled.some(pack => packs.filter(other => other.id === pack.id).length !== 1 || bindings.filter(binding => binding.pack_id?.toLowerCase() === pack.id).length !== 1);
     const state = bindings === null ? "unconfirmed" : ambiguous || enabled.length > 1 ? "ambiguous" : enabled.length === 1 ? "enabled"
       : candidates.some(pack => bindings.some(binding => binding.pack_id?.toLowerCase() === pack.id)) ? "version-mismatch" : "disabled";
-    return [id, { name: definition.name, state, packs: candidates.map(pack => ({ id: pack.id, name: pack.name, version: pack.version })), basis: "world_behavior_packs.json + manifest UUID/版本 + 已知脚本布局" }];
+    return [id, { name: definition.name, state, packs: candidates.map(pack => ({ id: pack.id, name: pack.name, version: pack.version })), basis: source + " + manifest UUID/版本 + 已知脚本布局" }];
   }));
 }
 const enabled = (capabilities, id) => capabilities?.[id]?.state === "enabled";

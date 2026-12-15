@@ -310,6 +310,8 @@ async function renderWorld({ source, format = "auto", dimension = "overworld", m
     throw Error("地图预览范围无效");
   bounds = normalizeBounds(bounds);
   chunks = normalizeChunks(chunks);
+  // 大视野仅传边界，由实际存在的区块索引选择靠近观察中心的块。
+  if (bounds && !chunks) maxChunks = Math.min(maxChunks, 1024);
   let root = path.resolve(source), temporary = false;
   let sourceIdentity;
   try {

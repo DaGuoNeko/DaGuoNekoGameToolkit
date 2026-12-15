@@ -8,6 +8,13 @@ const { inspectSelection } = require("../electron/file-selection.cjs");
 const { renameWithRetry } = require("../electron/file-rename.cjs");
 const { artifactPath } = require("./fixtures/artifacts.cjs");
 
+test("wide views resolve existing locations near the center without enumerating empty chunks",async()=>{
+  const source=artifactPath("wide-map");
+  await bedrockMap(source);
+  const view=await renderWorld({source,dataRoot:artifactPath("wide-work"),bounds:{minX:-100000,maxX:100000,minZ:-100000,maxZ:100000},centerX:16,centerZ:16,maxChunks:1});
+  assert.equal(view.truncated,true);
+  assert.deepEqual(view.chunkIds,["1,1"]);
+});
 test("cached map index preserves all dimensions and selection results and invalidates on change", async () => {
   const source = artifactPath("source"), directory = artifactPath("cache");
   await bedrockMap(source); await fs.mkdir(directory, { recursive: true });

@@ -1,5 +1,5 @@
 const crypto = require("node:crypto");
-const { profilesForDiscovery } = require("../client/engine-profiles.cjs");
+const { profilesForDiscovery, engineCapabilities } = require("../client/engine-profiles.cjs");
 const { inspectWindow, readinessCode, gameplayUIs } = require("./automation-observation.cjs");
 const { settingsSchema, select, projectView } = require("./automation-config.cjs");
 const { captureScene } = require("./automation-scene.cjs");
@@ -14,9 +14,22 @@ const { withMcdk } = require("./mcp-endpoint.cjs");
 const { dimensionProbeCode, buildHeightProbeCode } = require("../worlds/terrain-runtime.cjs");
 const { sharedSources } = require("../../../shared/source-sharing.cjs");
 const { isolatedGameVersions } = require("../../host-isolation-support.cjs");
-const { runContentCommand } = require("../profiles/content-commands.cjs");
+const { runContentCommand, resolveWorld } = require("../profiles/content-commands.cjs");
+const { importModelBytes, prepareModelProject } = require("../profiles/model-projects.cjs");
+const { readGeometry, readTexture } = require("../profiles/content-files.cjs");
 const { captureEffect } = require("./effect-preview.cjs");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const terrainTools = {
+  terrain_prepare: "prepare",
+  terrain_start_source: "startSource",
+  terrain_capture_source: "sourceSave",
+  terrain_source_done: "sourceDone",
+  terrain_start_target: "startTarget",
+  terrain_preview: "preview",
+  terrain_apply: "targetPaste",
+  terrain_rollback: "revoke",
+  terrain_verify_target: "verifyTarget",
+};
 const modelTools = {
   list_content: "content.scan",
   read_content: "content.scan",
@@ -206,6 +219,7 @@ class AutomationRouter {
           engineVersion: s.engineVersion || null,
           engineDigest: s.engineDigest || null,
           engineProfile: s.engineProfile || null,
+          engineCapabilities: engineCapabilities(s.engineProfile),
           sourceRoots: s.sourceRoots || [],
           sharedSources: sharedSources(
             s.sourceRoots,
@@ -261,7 +275,7 @@ class AutomationRouter {
     // Never evict launch IDs: refusing after the cap is safer than replaying an old launch.
     if (this.launches.size >= 1000)
       throw Error("本次运行的 AI 启动请求已达 1000 条上限，请先检查现有客户端");
-    const independent = !!args.sessionId || ["launch_client", "launch_world", "import_world", "clone_world"].includes(name);
+    const independent = !!args.sessionId || ["launch_client", "launch_world", "import_world", "clone_world", "recycle_world", "restore_world", "purge_world"].includes(name);
     const promise = (independent ? Promise.resolve() : this.operationQueue).then(fn);
     if (!independent) this.operationQueue = promise.catch(() => {});
     this.launches.set(args.requestId, { hash, promise });
@@ -298,7 +312,7 @@ class AutomationRouter {
       ...assertion, assetLoadPhase: assertionPhase(assertion.text), blockingFile: blockingFile(assertion.text),
     }));
   }
-  async readiness(args) {
+  async readiness(args, includeWorldPath = false) {
     const worker = this.worker(args.sessionId), s = worker.session;
     const match = this.debug.snapshot().sessions.find(
       x => x.connected && x.registrationId === s.bridgeRegistrationId && x.mcdkPid === s.pid,
@@ -347,7 +361,8 @@ class AutomationRouter {
     // 模态断言会堵住游戏线程；先查窗口，再决定是否发 Python 请求。
     if (!state.blockers.length && b.state === "game_ready" && b.gameIpcConnected && b.debugCapabilityEnabled) {
       try {
-        const identity = await this.debug.code(b.id, b.connectionGeneration, readinessCode, true,
+        const code = includeWorldPath ? readinessCode + "\n_result['worldPath']=clientlevel.get_level_path()" : readinessCode;
+        const identity = await this.debug.code(b.id, b.connectionGeneration, code, true,
           () => this.guard(worker, b.connectionGeneration, b.stateSequence, b.minecraftPid));
         this.guard(worker, b.connectionGeneration, b.stateSequence, b.minecraftPid);
         state.worldLoaded = typeof identity?.world === "string" && identity.world.length > 0;
@@ -356,6 +371,7 @@ class AutomationRouter {
           Array.isArray(identity.position) && identity.position.length === 3 &&
           identity.position.every(Number.isFinite);
         state.world = identity?.world ?? null;
+        if (includeWorldPath) state.worldPath = identity?.worldPath;
         state.playerId = identity?.playerId ?? null;
         state.position = identity?.position ?? null;
         state.topUI = identity?.topUI ?? null;
@@ -377,13 +393,31 @@ class AutomationRouter {
   }
   async runtimeDimensionProbe(args, buildHeight = false) {
     const worker = this.worker(args.sessionId);
-    const ready = await this.readiness(args);
-    if (!ready.playerId) throw Error("PLAYER_UNAVAILABLE：请先进入目标存档");
-    const b = this.bridge(worker, args.generation, true);
+    const session = worker.session, actual = session.actualWorldPath;
+    const checkHost = () => {
+      if (worker.session !== session || session.role !== "world" || session.storageMode !== "isolated" ||
+          session.worldId !== args.worldId || !actual || session.actualWorldPath !== actual || session.externalDataRoot)
+        throw Error("HEIGHT_PROBE_REQUIRES_ISOLATED_SESSION：请指定测试副本对应的独立存档主机");
+    };
+    if (buildHeight) checkHost();
+    const ready = await this.readiness(args, buildHeight);
+    if (!ready.playerId || (buildHeight && (!ready.ready || !ready.gamePid || ready.stateSequence == null)))
+      throw Error("PLAYER_UNAVAILABLE：请先进入目标存档并确认游戏就绪");
+    const b = { ...this.bridge(worker, args.generation, true) };
+    if (buildHeight) await this.worlds.verifyTestCopy(args.worldId, actual, ready.worldPath);
+    const guard = () => {
+      if (buildHeight) checkHost();
+      const current = this.guard(worker, args.generation, ready.stateSequence, ready.gamePid);
+      if (current.id !== b.id) throw Error("WORLD_CHANGED：调试连接已切换");
+    };
+    guard();
     const code = buildHeight
       ? buildHeightProbeCode(ready.playerId, args.dimension, args.candidateY)
       : dimensionProbeCode(ready.playerId, args.dimension ?? null, args.candidateY || []);
-    return result(await this.debug.code(b.id, b.connectionGeneration, code, false, () => this.guard(worker, b.connectionGeneration, b.stateSequence, b.minecraftPid)));
+    const value = await this.debug.code(b.id, b.connectionGeneration, code, false, guard);
+    if (buildHeight && typeof value?.ok !== "boolean")
+      throw Error("HEIGHT_PROBE_UNKNOWN：无法确认测试副本恢复结果，请检查存档，勿自动重试");
+    return buildHeight && !value.ok ? { ...result(value), isError: true } : result(value);
   }
   async capture(args) {
     const worker = this.worker(args.sessionId);
@@ -406,9 +440,14 @@ class AutomationRouter {
     const key = args.sessionId + ":" + args.generation + ":" + before.processCreatedAt;
     const captureId = crypto.createHash("sha256").update(frame.data).digest("hex");
     const previous = this.captures.get(key);
-    this.captures.set(key, captureId);
+    const timestamp = frame.frameTimestampClock === "qpc_100ns" && Number.isSafeInteger(frame.frameTimestamp)
+      && frame.frameTimestamp > 0 ? frame.frameTimestamp : null;
+    const comparable = timestamp !== null && previous?.timestamp != null;
+    if (comparable && timestamp <= previous.timestamp)
+      throw Error("CAPTURE_STALE_FRAME：截图帧时间未前进，请核查目标窗口");
+    this.captures.set(key, { captureId, timestamp:timestamp ?? previous?.timestamp });
     if (this.captures.size > 128) this.captures.delete(this.captures.keys().next().value);
-    const sameAsPrevious = previous === undefined ? null : previous === captureId;
+    const sameAsPrevious = previous === undefined ? null : previous.captureId === captureId;
     if (args.requireChanged && sameAsPrevious !== false)
       throw Error("FRAME_CHANGE_UNCONFIRMED：没有基准帧或画面完全相同，不能区分静止画面和旧帧");
     return {
@@ -420,7 +459,7 @@ class AutomationRouter {
           startedAt, capturedAt: new Date().toISOString(), captureId,
           width: frame.width, height: frame.height, originalResolution: frame.originalResolution !== false,
           window: after.window, backend: frame.backend,
-          sameAsPrevious, frameTimestamp: frame.frameTimestamp, frameTimestampClock: frame.frameTimestampClock || null, freshness: "unknown",
+          sameAsPrevious, frameTimestamp: frame.frameTimestamp, frameTimestampClock: frame.frameTimestampClock || null, freshness: comparable ? "newer_than_previous" : "unknown",
         }) },
       ],
     };
@@ -438,7 +477,7 @@ class AutomationRouter {
         lockedSession = args.sessionId;
       }
       const response = await this.dispatch(name, args);
-      if (["create_project", "update_project", "import_world", "clone_world", "update_game_options"].includes(name))
+      if (["create_project", "update_project", "import_world", "clone_world", "recycle_world", "restore_world", "purge_world", "import_bbmodel", "update_game_options"].includes(name))
         this.onDataChanged?.({method:name,projectId:args.projectId||null});
       return response;
     } catch (error) {
@@ -453,6 +492,12 @@ class AutomationRouter {
     finally { if (lockedSession) this.busy.delete(lockedSession); }
   }
   async dispatch(name, args) {
+    if (Object.hasOwn(terrainTools, name) || name === "terrain_status") {
+      if (!this.architecture) throw Error("当前实例未提供地形导入");
+      if (args.instanceId !== this.instanceId) throw Error("工具箱实例已变化，请重新读取 toolbox_status");
+      if (name === "terrain_status") return result(await this.architecture.call("status", args));
+      return this.once(name, args, async () => result(await this.architecture.call(terrainTools[name], args)));
+    }
     switch (name) {
       case "capture_skin_preview":
       case "capture_model_preview":
@@ -492,14 +537,25 @@ class AutomationRouter {
             autoJoinAssertionPolicy: this.joiner ? "pause_preserve" : null,
             terrainAutomation: {
               dimensionRuntimeProbe: true,
-              buildHeightProbe: "isolated_only",
+              buildHeightProbe: "isolated_test_copy_only",
               architectureImport: !!this.architecture,
+              taskSessionControl: !!this.architecture,
               externalDataRoot: !!this.architecture,
             },
           },
         });
       case "list_clients":
         return result({ clients: this.clients() });
+      case "recycle_world":
+      case "restore_world":
+      case "purge_world":
+        return this.once(name, args, async () => {
+          const id = args.worldId;
+          if (name === "purge_world") await this.worlds.purge([id], args.confirmed, args.name);
+          else if (name === "restore_world") await this.worlds.restore(null,id);
+          else await this.worlds.recycle(null,id,args.confirmed);
+          return result({worldId:id, status:name === "purge_world" ? "deleted" : name === "restore_world" ? "restored" : "recycled"});
+        });
       case "preview_world_launch":
         return result(await this.sessions.previewWorld(args.worldId).catch((error) => ({
           worldId: args.worldId, mode: "blocked", reason: error.message,
@@ -560,6 +616,7 @@ class AutomationRouter {
             args.source,
             args.mode || "copy",
             name === "clone_world" ? args.worldId : undefined,
+            { testCopy: name === "clone_world" && args.testCopy === true },
           );
           return result({
             world,
@@ -572,7 +629,7 @@ class AutomationRouter {
       case "inspect_world_source":
         return result(await this.worlds.inspectSource(args.source));
       case "validate_world_assets":
-        return result(await this.worlds.validateAssets(args.worldId));
+        return bounded(await this.sessions.inspectWorldAssets(args.worldId));
       case "inspect_world_packs":
         return result(await this.worlds.inspectPackHealth(args.worldId));
       case "list_worlds": {
@@ -585,6 +642,9 @@ class AutomationRouter {
             deletedAt: w.deletedAt,
             deleted: !!w.deleted,
             copying: !!w.copying,
+            testCopyOf: w.testCopy?.sourceWorldId ?? null,
+            linked: !!w.linkedPath,
+            purging: !!w.purging,
             ready: !!w.ready,
             error: w.error || null,
           })),
@@ -616,16 +676,16 @@ class AutomationRouter {
         return this.once(name, args, async () => {
           let state, assetPreflight;
           if (name === "launch_world") {
-            if (args.assetPreflight === "report" && args.confirmed !== true)
-              throw Error("请确认仅记录资源预检后尝试启动，存档/进程保护仍然有效");
+            if (args.assetPreflight === "report" && (args.confirmed !== true || !args.assetDigest))
+              throw Error("请先按当前启动配置检查资源，并传入确认过的 assetDigest");
             const world = (await this.worlds.list()).worlds.find(
               (w) => w.id === args.worldId,
             );
             if (!world?.profileId) throw Error("存档不存在或未绑定启动配置");
             state = await this.sessions.start(world.profileId, world.id, null, {
               debug: true,
-              beforeStart: async () => {
-                assetPreflight = await this.sessions.checkWorldAssets(args.worldId, args.assetPreflight);
+              beforeStart: async config => {
+                assetPreflight = await this.sessions.checkWorldAssets(args.worldId, args.assetPreflight, config, args.assetDigest);
               },
             });
           } else {
@@ -650,9 +710,14 @@ class AutomationRouter {
           });
         });
       case "client_logs": {
-        const all = this.worker(args.sessionId).logs;
+        const worker = this.worker(args.sessionId);
+        const game = args.channel === "game" ? this.sessions.gameLogs?.snapshot(args.sessionId) : null;
+        if (args.channel === "game" && !game) throw Error("当前实例未提供原版日志采集");
+        const all = game ? game.logs : worker.logs;
         return result({
           sessionId: args.sessionId,
+          ...(game ? {channel:"game",phase:game.phase,message:game.message,error:game.error,
+            retryAt:game.retryAt, failure:game.failure} : {}),
           oldestId: all[0]?.id,
           latestId: all.at(-1)?.id,
           truncated:
@@ -721,8 +786,17 @@ class AutomationRouter {
         );
         return name === "call_client_mcdk_tool" ? value : result(value);
       }
-      case "client_readiness":
-        return result(await this.readiness(args));
+      case "client_readiness": {
+        const state = await this.readiness(args);
+        const worker = this.worker(args.sessionId);
+        const session = worker.session;
+        const allowed = engineCapabilities(session.engineProfile);
+        const observed = {debug:state.gameIpcConnected && state.debugCapabilityEnabled,
+          player:state.playerLoaded, world:state.worldLoaded, window:!!state.window,
+          localJoin:session.autoJoin?.phase || null,
+          isolated:session.storageMode === "isolated" && !!session.isolationRoot};
+        return result({...state,engine:{digest:session.engineDigest || null,allowed,observed}});
+      }
       case "wait_client_ready": {
         const end = Date.now() + (args.timeoutMs ?? 30000);
         let last, generation = args.generation;
@@ -770,29 +844,21 @@ class AutomationRouter {
         return this.once(name, args, () => captureScene(this, args));
       case "probe_dimension_runtime":
         return this.once(name, args, () => this.runtimeDimensionProbe(args, false));
-      case "probe_build_height": {
-        const worker = this.worker(args.sessionId);
-        if (worker.session.storageMode !== "isolated") throw Error("HEIGHT_PROBE_REQUIRES_ISOLATED_SESSION");
+      case "probe_build_height":
         return this.once(name, args, () => this.runtimeDimensionProbe(args, true));
-      }
-      case "terrain_prepare":
-        return this.once(name, args, async () => result(await this.architecture.call("prepare", args)));
-      case "terrain_capture_source":
-        return this.once(name, args, async () => result(await this.architecture.call("sourceSave", args)));
-      case "terrain_preview":
-        return this.once(name, args, async () => result(await this.architecture.call("preview", args)));
-      case "terrain_apply":
-        return this.once(name, args, async () => result(await this.architecture.call("targetPaste", args)));
-      case "terrain_rollback":
-        return this.once(name, args, async () => result(await this.architecture.call("revoke", args)));
-      case "terrain_status": {
-        let state = await this.architecture.state();
-        if (!state && args.externalDataRoot) {
-          await this.architecture.openExternal(args.taskId, args.externalDataRoot);
-          state = await this.architecture.state();
-        }
-        if (!state || state.id !== args.taskId) throw Error("地形任务不存在或已变化");
-        return result(state);
+      case "import_bbmodel":
+        return this.writeOnce(name,args,async () => result(await importModelBytes(Buffer.from(JSON.stringify(args.project)),this.studioRoot)));
+      case "export_bbmodel": {
+        const root = (await resolveWorld(this.worlds,args.worldId))?.root;
+        const read = () => readGeometry(this.modLibrary,args.path,root,this.studioRoot);
+        const doc = await read();
+        const geometry = doc.geometries.find(g => g.identifier === args.identifier);
+        if (!geometry || doc.revision !== args.revision) throw Error("模型已变化，请重新读取");
+        const texture = args.texturePath ? await readTexture(this.modLibrary,args.texturePath,root,this.studioRoot) : null;
+        const data = await prepareModelProject(this.modLibrary,{...geometry,path:doc.path,texture:texture?.dataUrl},root,this.studioRoot);
+        if ((await read()).revision !== doc.revision || (texture && (await readTexture(this.modLibrary,args.texturePath,root,this.studioRoot)).revision !== texture.revision))
+          throw Error("导出期间模型或贴图已变化，请重新读取");
+        return bounded({project:JSON.parse(data.toString("utf8")),revision:doc.revision});
       }
       case "list_content":
       case "read_content":
@@ -832,6 +898,7 @@ class AutomationRouter {
   async modelTool(name, args) {
     if (!this.modLibrary || !this.contentIndex || !this.studioRoot) throw Error("当前实例不支持模组内容与模型");
     const value = await runContentCommand(modelTools[name], args, {
+      sessions: this.sessions,
       modLibrary: this.modLibrary,
       contentIndex: this.contentIndex,
       worlds: this.worlds,

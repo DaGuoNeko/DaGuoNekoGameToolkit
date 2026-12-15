@@ -120,6 +120,15 @@ const { artifactRoot, testResultsRoot } = require("./fixtures/artifacts.cjs");
     await ipc("architecture.start-target", args); task = await settled("target-running"); sessionId = task.targetSessionId;
     await ready(world.id);
     await batch({ op: "read", min: [100,100,100], max: [103,100,100], dimension: 0 });
+    // 服务端能读方块时客户端可能仍在加载，切维前先确认 HUD 已进入游戏。
+    let entered = false;
+    for (let i=0;i<60;i++) {
+      const top = await ipc("debug.execute",{sessionId:target.id,generation:target.connectionGeneration,
+        isClient:true,code:"import mod.client.extraClientApi as api\n_result=api.GetTopUI()"});
+      if (["hud_screen","hud.hud_screen","in_game_play_screen"].includes(top)) { entered = true; break; }
+      await sleep(500);
+    }
+    assert(entered,"test client is still loading");
     const dim = await execute("import mod.server.extraServerApi as api\nf=api.GetEngineCompFactory()\np=str(api.GetPlayerList()[0])\ns=api.GetSystem('dgnTerrainFixture','fixture')\n_result={'created':s.created if s else None,'pos':f.CreatePos(p).GetFootPos(),'move':f.CreateDimension(p).ChangePlayerDimension(3,(100,110,100))}");
     console.log('dimension probe='+JSON.stringify(dim));
     assert.equal(dim.move, true);
@@ -143,12 +152,11 @@ const { artifactRoot, testResultsRoot } = require("./fixtures/artifacts.cjs");
     assert.deepEqual(transferred.map(b=>b.name), ["minecraft:stone","minecraft:stone","minecraft:oak_stairs","minecraft:chest","minecraft:oak_stairs","minecraft:water"]);
     assert.match(JSON.stringify(transferred[3].entity), /minecraft:diamond/);
     assert.equal(transferred[4].name, "minecraft:oak_stairs");
-    const warning = (await ipc("architecture.state")).warnings || [];
-    assert(warning.some(w => /含水/.test(w)), "waterlogged limitation should be explicit");
+    assert.deepEqual(transferred[4].liquid,{name:"minecraft:water",aux:0});
     checks.push("java-to-bedrock-current-IPC-custom-dimension-keep-readback");
     await ipc("architecture.revoke", { ...args, confirmed: true }); await settled("undone");
-    const undoneNames = (await batch({ op: "read", ...targetTile })).blocks.map(b => b.name);
-    assert.deepEqual(undoneNames, ["minecraft:stone","minecraft:stone","minecraft:air","minecraft:air","minecraft:water","minecraft:air"]);
+    const undone = (await batch({ op: "read", ...targetTile })).blocks;
+    assert.deepEqual(undone,targetInitial);
     await ipc("architecture.preview", { ...args, targetX: 100, targetY: 100, targetZ: 100, policy: "overwrite", includeAir: true });
     task = await settled("preview-ready");
     assert.equal(task.plan.counts.changed, 5);
@@ -158,6 +166,7 @@ const { artifactRoot, testResultsRoot } = require("./fixtures/artifacts.cjs");
     assert(equal(finalBlocks.slice(2), transferred.slice(2)));
     checks.push("chest-items-waterlogged-stairs-and-custom-dimension-readback");
     await ipc("architecture.revoke", { ...args, confirmed: true }); await settled("undone");
+    assert.deepEqual((await batch({ op:"read", ...targetTile })).blocks,targetInitial);
     checks.push("overwrite-including-air-undo-preserves-unrelated-world");
     await fs.mkdir(testResultsRoot, { recursive: true });
     await fs.writeFile(path.join(testResultsRoot, "terrain-live.json"), JSON.stringify({ passed: true, checks, root, task: task.id }, null, 2));

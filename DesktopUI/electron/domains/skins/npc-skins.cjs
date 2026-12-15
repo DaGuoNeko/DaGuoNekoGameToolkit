@@ -6,6 +6,9 @@ const path = require("node:path");
 const zlib = require("node:zlib");
 const yauzl = require("yauzl");
 const targets = require("./skin-targets.json");
+const slots = require("../../../shared/skins/npc-slots.json");
+const slotTextures = require("../../../shared/skins/npc-slot-textures.json");
+const animationSets = require("../../../shared/skins/npc-animations.json");
 const templateZip = require("./npc-skin-template.cjs");
 
 const MAX_SKINS = 1000;
@@ -315,6 +318,8 @@ function normalizeSlot(target, value) {
   const slot = value == null || !String(value).trim() ? defaultSlot(target) : String(value).trim();
   if (slot.length > 80 || !/^[a-zA-Z0-9_.-]+$/.test(slot))
     throw Error("贴图槽位只能包含字母、数字、下划线、点和短横线");
+  const available = slots[target];
+  if (available?.length && !available.includes(slot)) throw Error("目标模型没有这个贴图槽位，请重新选择");
   return slot;
 }
 
@@ -340,10 +345,11 @@ function emptyPng(width, height) {
     pngChunk("IEND", Buffer.alloc(0)),
   ]);
 }
-function initialSkinPng(target) {
+function initialSkinPng(target, slot) {
   if (isHuman(target)) return blankSkinPng();
   npcTextures ??= require("../../../shared/skins/npc-textures.json");
-  if (npcTextures[target]) return pngFromDataUrl(npcTextures[target]);
+  const texture = slotTextures[target]?.[slot] || (slot === defaultSlot(target) ? npcTextures[target] : null);
+  if (texture) return pngFromDataUrl(texture);
   npcModels ??= require("../../../shared/skins/npc-models.json");
   const model = npcModels[target];
   return emptyPng(model?.tw || 64, model?.th || 64);
@@ -566,7 +572,15 @@ class NpcSkins {
     return this.ready;
   }
   targets() {
-    return targets.map((item) => ({ ...item }));
+    npcModels ??= require("../../../shared/skins/npc-models.json");
+    npcTextures ??= require("../../../shared/skins/npc-textures.json");
+    return targets.map(item => {
+      const id = item.identifier, animations = animationSets[id];
+      return { ...item, slots: slots[id] || [item.texture_slot], hasGeometry: !!(item.human || npcModels[id]),
+        hasDefaultTexture: !!(item.human || slotTextures[id]?.[item.texture_slot] || npcTextures[id]),
+        defaultAnimation: animations?.default || null,
+        animations: (animations?.clips || []).map(clip => ({ name: clip.name, length: clip.length, loop: clip.loop })) };
+    });
   }
   async load() {
     try {
@@ -665,7 +679,7 @@ class NpcSkins {
       const author = textValue(input.author, "作者", MAX_TEXT);
       const target = normalizeIdentifier(input.targetIdentifier);
       const slot = normalizeSlot(target, input.textureSlot);
-      const bytes = initialSkinPng(target);
+      const bytes = initialSkinPng(target, slot);
       validateTexture(bytes, target);
       const used = new Set(skins.map((skin) => String(skin.id).toLowerCase()));
       const id = skinId(used);
@@ -698,7 +712,7 @@ class NpcSkins {
       if (index < 0) throw Error("找不到这个皮肤");
       const current = skins[index];
       const target = normalizeIdentifier(patch.targetIdentifier == null ? current.targetIdentifier : patch.targetIdentifier);
-      const slot = normalizeSlot(target, patch.textureSlot == null ? current.textureSlot : patch.textureSlot);
+      const slot = normalizeSlot(target, patch.textureSlot ?? (target === current.targetIdentifier ? current.textureSlot : undefined));
       const file = this.ownedFile(current);
       const bytes = patch.image ? pngFromDataUrl(patch.image) : await fs.readFile(file);
       validateTexture(bytes, target);

@@ -132,6 +132,19 @@ async function fixture(t) {
     mods,
   };
 }
+test("preflight failure leaves the original host running on restart", async t => {
+  const f = await fixture(t);
+  await f.change([f.next]);
+  const status = await f.service.status(f.context);
+  const check = f.worlds.validateAssets.bind(f.worlds);
+  f.worlds.validateAssets = async (id, config) => {
+    if (!config) return check(id);
+    return {ok:false,digest:"changed",errors:[{type:"invalid_png",file:"texture.png"}]};
+  };
+  await assert.rejects(f.service.restart({...f.context,confirmed:true,token:status.token}), /WORLD_ASSET_PREFLIGHT_FAILED/);
+  assert.equal(f.worker.session.running,true);
+  assert.deepEqual(f.stops,[]);
+});
 test("restart rejects a replacement that would require compatibility beside another host before stopping", async t => {
   const f = await fixture(t);
   await f.sessions.start(f.id, f.b.id);

@@ -5,7 +5,7 @@ import { normalizePlan, region } from "../../../shared/terrain-model.cjs";
 import "./architecture-import.css";
 
 const call = (name, args = {}) => window.toolkit.call("architecture." + name, args);
-const labels = { preparing: "准备来源副本", prepared: "来源已准备", "source-starting": "启动来源世界", "source-running": "等待选择区域", copying: "正在读取地形", "source-ready": "选区读取完成", "source-stopping": "保存并退出来源", "source-saved": "准备进入目标", "backing-up": "备份目标存档", "target-running": "等待检查目标", previewing: "正在比较目标区域", "preview-ready": "等待确认导入", pasting: "正在写入并核对", done: "导入完成", undoing: "正在撤销", undone: "撤销完成", interrupted: "任务已停止" };
+const labels = { preparing: "准备来源副本", prepared: "来源已准备", "source-starting": "启动来源世界", "source-running": "等待选择区域", copying: "正在读取地形", "source-ready": "选区读取完成", "source-stopping": "保存并退出来源", "source-saved": "准备进入目标", "backing-up": "备份目标存档", "target-running": "等待检查目标", previewing: "正在比较目标区域", "preview-ready": "等待确认导入", pasting: "正在写入并核对", done: "写入已回读", verifying:"正在核对重启后的方块", undoing: "正在撤销", undone: "撤销已回读", interrupted: "任务已停止" };
 const defaults = { x1: 0, y1: 64, z1: 0, x2: 15, y2: 95, z2: 15, targetX: 0, targetY: 64, targetZ: 0 };
 const number = value => value === "" ? NaN : Number(value);
 const fmt = value => Number(value || 0).toLocaleString("zh-CN");
@@ -218,7 +218,16 @@ export function ArchitectureImport({ worldId: initialWorldId, worlds = [], sourc
         {task.plan?.manifest && <div className="terrain-preview"><div className="terrain-heading"><strong>维度 {task.plan.dimension} · 导入预览</strong><span>{task.plan.options.origin.join(", ")}</span></div><div className="terrain-counts">{[["changed", "将修改"], ["kept", "保留目标"], ["air", "跳过空气"], ["identical", "已相同"]].map(([key, label]) => <div key={key}><strong>{fmt(task.plan.counts[key])}</strong><span>{label}</span></div>)}</div><p className="terrain-help">导入前已保存完整目标副本。写入时再次比较方块，预览后发生的编辑不会被直接覆盖。</p><Button primary disabled={busy || task.stage !== "preview-ready" || !previewMatches} onClick={() => setConfirm("paste")}>确认导入 {fmt(task.plan.counts.changed)} 格</Button>{!previewMatches && <p className="terrain-help">位置或策略已改变，请重新生成预览。</p>}</div>}
       </section>}
       {position?.dimension != null && <p className="terrain-location"><Icon name="gamepad" size={16} />当前读取：维度 {position.dimension} · {position.position.join(", ")} · 高度 {position.min[1]}～{position.max[1]}</p>}
-      {own && task.kind === "schematic" && Array.from(new Set(task.warnings), warning => <p className="terrain-alert" key={warning}>{warning}</p>)}
+      {own && ["done","undone"].includes(task.stage) && task.writeSessionId && <section className="terrain-status">
+        <p>游戏内回读已完成。请在游戏内正常保存退出，直接结束进程可能丢失刚才的变更。</p>
+        <div className="terrain-actions">
+          <Button disabled={busy} onClick={()=>run("start-target")}>重新启动目标</Button>
+          <Button disabled={busy || task.targetSessionId===task.writeSessionId} onClick={()=>run("verify-target")}>核对保存结果</Button>
+        </div>
+        {task.verification && <p role="status">已核对 {task.verification.checked} 格，{task.verification.mismatched} 格与记录不一致
+          {task.verification.examples.map(pos=><span key={pos.join()}> · {pos.join(", ")}</span>)}</p>}
+      </section>}
+      {own && Array.from(new Set(task.warnings), warning => <p className="terrain-alert" key={warning}>{warning}</p>)}
       {own && <section className="terrain-status" role="status"><div className="terrain-heading"><strong>{labels[task.stage] || task.stage}</strong><span>{percent == null ? "" : percent + "%"}</span></div>{task.busy && <progress max="100" {...(percent != null ? { value: percent } : {})} aria-label="地形任务进度" />}{task.busy && <p>{task.stage === "preparing" ? task.message : `${fmt(progress?.completed)} / ${fmt(progress?.total)}`}</p>}<div className="terrain-actions">{task.busy && <Button onClick={() => run("stop")}>停止任务</Button>}<Button disabled={busy} onClick={() => run("folder")}>打开备份与任务目录</Button>{task.attempted > 0 && <Button disabled={busy} onClick={() => setConfirm("revoke")}>撤销本次导入</Button>}{!task.busy && (!task.attempted || task.stage === "done") && <Button onClick={() => setEditing(!editing)}>{editing ? "返回当前任务" : "新建导入任务"}</Button>}</div><ErrorBox>{task.error}</ErrorBox></section>}
       <p className="terrain-help">此功能迁移地形方块、状态和可读取的方块实体；不迁移动物、玩家、群系、结构生成规则或模组脚本。目标自定义维度及模组方块需由目标存档自身提供。</p>
       <ErrorBox>{error}</ErrorBox>

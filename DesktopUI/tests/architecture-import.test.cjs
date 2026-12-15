@@ -107,6 +107,17 @@ test("terrain preview binds edited origin/policy and dimension, journals before 
   await s.targetPaste({ taskId: s.task.id, previewId: s.task.plan.id, confirmed: true }); await s.job;
   assert.equal(s.task.stage, "done");
   assert.deepEqual(blocks(), [stone, air]);
+  await assert.rejects(s.verifyTarget({taskId:s.task.id}),/重新启动/);
+  s.task.targetSessionId=s.actions.worker().session.id="restart-1";
+  await s.verifyTarget({taskId:s.task.id}); await s.job;
+  assert.equal(s.task.verification.ok,true);
+  assert.equal(s.task.verification.checked,2);
+  blocks()[0]=dirt;
+  await s.verifyTarget({taskId:s.task.id}); await s.job;
+  assert.equal(s.task.verification.ok,false);
+  assert.deepEqual(s.task.verification.examples,[[20,64,0]]);
+  assert.equal(s.task.stage,"done");
+  blocks()[0]=stone;
   await s.revoke({ taskId: s.task.id, confirmed: true }); await s.job;
   assert.equal(s.task.stage, "undone");
   assert.deepEqual(blocks(), [air, dirt]);
@@ -128,6 +139,88 @@ test("terrain uncertain write stops, preserves journal and never automatically r
   assert.equal(reopened.task.attempted, 1);
   assert.equal(calls, 1);
 });
+test("MCP imports from the selected external library without replacing the main library, then previews, applies and undoes", async t => {
+  const { AutomationRouter } = require("../electron/domains/automation/automation-router.cjs");
+  const { WorldLibrary } = require("../electron/domains/worlds/worlds.cjs");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "dgn-terrain-route-"));
+  t.after(async () => {
+    assert.equal(path.dirname(root), await fs.realpath(os.tmpdir()));
+    assert.equal(await fs.realpath(root), root);
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const source = path.join(root, "original");
+  await fs.mkdir(path.join(source, "db"), { recursive: true });
+  await fs.writeFile(path.join(source, "level.dat"), levelData("fixture"));
+  const store = { project: () => ({ id: "p", root }) };
+  const worlds = new WorldLibrary(store, path.join(root, "main"));
+  const target = await worlds.importWorld("p", "target", source);
+  const launches = [];
+  const sessions = {
+    worlds, workers: [],
+    async start(profileId, worldId, blank, options, library = this.worlds) {
+      assert.equal(this.worlds, worlds);
+      assert.equal((await library.list()).worlds[0].id, worldId);
+      const id = "s" + launches.push(library.root);
+      this.workers.push({ session: { id, worldId, running: true, externalDataRoot: options.externalDataRoot } });
+      return { selectedSession: id };
+    },
+    async stop(id) { this.workers.find(w => w.session.id === id).session.running = false; },
+  };
+  const actions = {
+    worker: id => sessions.workers.find(w => w.session.id === id),
+    target: worker => ({ sessionId: worker.session.id, generation: 2 }),
+    record: () => ({}), player: async () => "123",
+    code: async () => ({ dimension: 0, position: [0,64,0], min: [0,0,0], max: [15,255,15] }),
+  };
+  const service = new ArchitectureImport({ dataRoot: path.join(root,"data"), sessions, worlds, actions });
+  const router = new AutomationRouter({ sessions, worlds, architecture: service });
+  let n = 0, cell = air;
+  service.batch = async ({worker}, data) => {
+    if (data.op === "read") return {blocks: [worker.session.worldId === target.id ? cell : stone]};
+    cell = data.op === "write" ? data.writes[0].after : data.writes[0].before;
+    return { completed: 1 };
+  };
+  const status = async args => JSON.parse((await router.call("terrain_status", args)).content[0].text);
+  const step = async (name, args, stage) => {
+    const request = { instanceId: router.instanceId, requestId: "r"+ ++n, confirmed: true, ...args };
+    const accepted = await router.call(name, request);
+    await service.job;
+    assert.deepEqual(await router.call(name, request), accepted);
+    const result = await status({instanceId: router.instanceId, taskId:service.task.id, externalDataRoot:args.externalDataRoot});
+    assert.equal(result.stage, stage, result.error);
+    assert.equal(sessions.worlds, worlds);
+    return result;
+  };
+  const prepare = dir => step("terrain_prepare", { kind:"bedrock", name:"fixture", source, targetWorldId:target.id, externalDataRoot:path.join(root,dir) }, "prepared");
+  const one = await prepare("one"), two = await prepare("two");
+  const task = {taskId:two.id, externalDataRoot:two.externalDataRoot};
+  assert.equal((await status({ instanceId:router.instanceId, taskId:one.id, externalDataRoot:one.externalDataRoot })).id, one.id);
+  assert.equal(service.task.id, two.id);
+  await assert.rejects(status({instanceId:"stale", ...task}), /实例/);
+  await assert.rejects(status({instanceId:router.instanceId, ...task, externalDataRoot:one.externalDataRoot}), /目录/);
+  const running = await step("terrain_start_source", task, "source-running");
+  assert.equal(launches.length, 1);
+  assert.equal(path.dirname(launches[0]), path.join(two.externalDataRoot, "world-library"));
+  const from = { ...task, sessionId:running.sourceSessionId, generation:2 };
+  const region = {sourceDimension:0,x1:0,y1:64,z1:0,x2:0,y2:64,z2:0};
+  await assert.rejects(step("terrain_capture_source", {...from,...region,generation:1}), /generation/);
+  await step("terrain_capture_source", {...from,...region}, "source-ready");
+  await step("terrain_source_done", from, "source-saved");
+  const started = await step("terrain_start_target", task, "target-running");
+  assert.equal(launches[1], worlds.root);
+  assert.equal(await fs.readFile(path.join(started.directory, started.backup.folder, "level.dat"), "hex"), levelData("fixture").toString("hex"));
+  const to = { ...task, sessionId:started.targetSessionId, generation:2 };
+  const preview = await step("terrain_preview", {...to, targetDimension:0,offset:[0,0,0],policy:"overwrite",includeAir:true}, "preview-ready");
+  await assert.rejects(step("terrain_apply", {...from,previewId:preview.plan.id}), /会话/);
+  await step("terrain_apply", {...to,previewId:preview.plan.id}, "done");
+  assert.deepEqual(cell,stone);
+  await step("terrain_rollback", to, "undone");
+  assert.deepEqual(cell,air);
+  assert.equal((await worlds.list()).worlds.length,1);
+  await service.dispose();
+  assert.equal(sessions.worlds, worlds);
+});
+
 test("terrain task can keep snapshots, runs and game logs in an external root", async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "dgn-terrain-external-"));
   const external = await fs.mkdtemp(path.join(os.tmpdir(), "dgn-terrain-task-"));

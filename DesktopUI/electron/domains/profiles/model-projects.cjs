@@ -42,7 +42,11 @@ function pngData(source, width, height) {
 
 async function importModelProject(selectedFile, studioRoot) {
   if (path.extname(selectedFile).toLowerCase() !== ".bbmodel") throw Error("请选择 .bbmodel 工程");
-  const original = await plainFile(selectedFile);
+  return importModelBytes(await plainFile(selectedFile), studioRoot);
+}
+
+async function importModelBytes(original, studioRoot) {
+  if (!Buffer.isBuffer(original) || !original.length || original.length > MAX_PROJECT) throw Error("工程为空或超过 16MB");
   const project = importProject(parse(original));
   if ((project.textures?.length || 1) * project.textureWidth * project.textureHeight > 16 * 1024 * 1024) throw Error("工程贴图总像素超过 1600 万限制");
   const texture = pngData(project.texture, project.textureWidth, project.textureHeight);
@@ -172,4 +176,4 @@ async function writeModelProject(selectedFile, bytes) {
   return { path: target };
 }
 
-module.exports = { importModelProject, prepareModelProject, writeModelProject };
+module.exports = { importModelProject, importModelBytes, prepareModelProject, writeModelProject };

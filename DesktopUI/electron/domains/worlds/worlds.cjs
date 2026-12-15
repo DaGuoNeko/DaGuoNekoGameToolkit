@@ -2,6 +2,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { atomicWrite, validateConfig } = require("../../services.cjs");
+const { renameWithRetry } = require("../../file-rename.cjs");
 const { LIBRARY_NAME, ID, managedId, folderFor, overlappingPaths } = require("./world-path.cjs");
 const { loadWorldInfo } = require("./world-info.cjs");
 const { openWorldZip } = require("./world-zip.cjs");
@@ -45,6 +46,11 @@ function stamped(value, text) {
 }
 const same = (a, b) =>
   path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
+async function directoryId(dir) {
+  const s = await fs.lstat(dir, { bigint: true });
+  if (!s.isDirectory() || s.isSymbolicLink() || !s.ino) throw Error("无法确认测试副本目录身份");
+  return `${s.dev}:${s.ino}`;
+}
 async function stat(file) {
   try {
     return await fs.lstat(file);
@@ -445,225 +451,189 @@ class WorldLibrary {
     if (info.present) await this.noLinks(info.path);
     return w;
   }
-  recycle(projectId, id, confirmed, options = {}) {
-    if (options.parallel) return this.recycleParallel(projectId, id, confirmed);
-    return this.withWorldLock(id, () => this.run(async () => {
-      if (confirmed !== true) throw Error("请先确认删除存档");
-      await this.mutable([id]);
-      const data = await this.read(),
-        w = this.find(
-          data,
-          projectId ? this.scopedProject(projectId) : null,
-          id,
-        ),
-        info = await this.inspect(w);
-      if (info.deleted) {
-        if (!w.deletedAt) { w.deletedAt = new Date().toISOString(); await this.write(data); }
-        await this.syncProfiles(data);
-        return true;
-      }
-      if (w.linkedPath) {
-        await this.detachLinked(w);
-        w.deletedAt = new Date().toISOString();
-        await this.write(data);
-        await this.syncProfiles(data);
-        return true;
-      }
+  // 先在索引队列外等独立主机发布路径。写入阶段重新读取并核对目标，
+  // 此时不得等待同样依赖索引队列的启动任务。
+  mutationPaths(w, operation) {
+    const live = w.linkedPath || this.location(w.id);
+    const trash = w.linkedPath ? this.location(w.id) : this.location(w.id, true);
+    if (w.linkedPath) return { operation, source:trash, target:trash, registrationOnly:true, linkedPath:live };
+    return operation === "recycle" ? { operation, source: live, target: trash } :
+      { operation, source: trash, target: live };
+  }
+  async guardTarget(w, operation, data) {
+    const resource = this.mutationPaths(w, operation);
+    await this.mutable([w.id], { ...resource, inQueue: !!data });
+    if (data && (await this.read())._revision !== data._revision)
+      throw Error("存档索引已被外部修改，请刷新后重试");
+  }
+  manageTarget(projectId, id, operation, onProgress, task) {
+    return this.withWorldLock(id, async () => {
+      const find = data => this.find(data, projectId ? this.scopedProject(projectId) : null, id);
+      const before = await this.run(async () => find(await this.read()));
+      onProgress?.({message:"正在核对存档占用和目录",completed:0,total:2});
+      await this.guardTarget(before, operation);
+      const snapshot = await this.inspect(before);
+      const directory = operation === "restore" ? this.location(id,true) : snapshot.path;
+      if (!before.linkedPath && (operation === "restore" ? snapshot.inTrash : snapshot.present))
+        await this.noLinks(directory);
+      onProgress?.({message:"正在复核并更新存档登记",completed:1,total:2});
+      return this.run(async () => {
+        const data = await this.read(), w = find(data);
+        if (JSON.stringify(before) !== JSON.stringify(w)) throw Error("存档登记已变化，请刷新后重试");
+        const info = await this.inspect(w);
+        if (JSON.stringify(info) !== JSON.stringify(snapshot)) throw Error("存档目录已变化，请刷新后重试");
+        const recheck = () => this.guardTarget(w, operation, data);
+        return task(w, data, info, recheck);
+      });
+    });
+  }
+  async recycle(projectId, id, confirmed, {onProgress} = {}) {
+    if (confirmed !== true) throw Error("请先确认删除存档");
+    return this.manageTarget(projectId, id, "recycle", onProgress, async (w, data, info, recheck) => {
       const target = this.location(id, true);
-      await this.safeDirectory(path.dirname(target), true);
-      if (info.present) {
-        await this.noLinks(info.path);
-        await fs.rename(info.path, target);
+      const move = !info.deleted && !w.linkedPath && info.present;
+      if (!w.linkedPath) await this.safeDirectory(path.dirname(target), true);
+      await recheck();
+      if (move) {
+        await this.safeDirectory(info.path);
+        await this.safeDirectory(path.dirname(target));
+        if (await stat(target)) throw Error("回收站已有同名数据，未覆盖");
+        await renameWithRetry(info.path, target, recheck);
       }
-      w.deletedAt = new Date().toISOString();
-      try {
-        await this.write(data);
-      } catch (e) {
-        if (info.present) await fs.rename(target, info.path);
-        throw e;
+      if (w.linkedPath && !info.deleted) await this.detachLinked(w);
+      if (!w.deletedAt) {
+        w.deletedAt = new Date().toISOString();
+        try { await this.write(data); }
+        catch (error) { if (move) await renameWithRetry(target, info.path); throw error; }
       }
       await this.syncProfiles(data);
       return true;
-    }));
+    });
   }
-  restore(projectId, id, options = {}) {
-    if (options.parallel) return this.restoreParallel(projectId, id);
-    return this.withWorldLock(id, () => this.run(async () => {
-      await this.mutable([id]);
-      const data = await this.read(),
-        w = this.find(
-          data,
-          projectId ? this.scopedProject(projectId) : null,
-          id,
-        ),
-        info = await this.inspect(w);
-      if (!info.deleted) {
-        await this.syncProfiles(data);
-        return true;
-      }
-      if (w.purging)
-        throw Error("该存档已开始永久删除，不能恢复，请重试永久删除");
-      if (w.linkedPath) {
-        if (!info.ready)
-          throw Error("原存档目录不存在或缺少 level.dat，请先恢复原路径");
-        delete w.deletedAt;
-        await this.write(data);
-        await this.syncProfiles(data);
-        return true;
-      }
-      if (info.present) throw Error("原位置已有数据，不能覆盖恢复");
+  restore(projectId, id, {onProgress} = {}) {
+    return this.manageTarget(projectId, id, "restore", onProgress, async (w, data, info, recheck) => {
+      if (w.purging) throw Error("该存档已开始永久删除，不能恢复，请重试永久删除");
+      if (!info.deleted) { await this.syncProfiles(data); return true; }
+      if (w.linkedPath && !info.ready) throw Error("原存档目录不存在或缺少 level.dat，请先恢复原路径");
+      if (!w.linkedPath && info.present) throw Error("原位置已有数据，不能覆盖恢复");
+      const trash = this.location(id, true);
+      await recheck();
       if (info.inTrash) {
-        await this.noLinks(this.location(id, true));
-        await fs.rename(this.location(id, true), info.path);
+        await this.safeDirectory(trash);
+        if (await stat(info.path)) throw Error("原位置已有数据，不能覆盖恢复");
+        await renameWithRetry(trash, info.path, recheck);
       }
       delete w.deletedAt;
-      try {
-        await this.write(data);
-      } catch (e) {
-        if (info.inTrash) await fs.rename(info.path, this.location(id, true));
-        throw e;
-      }
+      try { await this.write(data); }
+      catch (error) { if (info.inTrash) await renameWithRetry(info.path, trash); throw error; }
       await this.syncProfiles(data);
       return true;
-    }));
-  }
-  async recycleParallel(projectId, id, confirmed) {
-    return this.withWorldLock(id, async () => {
-      if (confirmed !== true) throw Error("请先确认删除存档");
-      await this.mutable([id]);
-      const snapshot = await this.run(async () => {
-      const data = await this.read(), w = this.find(data, projectId ? this.scopedProject(projectId) : null, id), info = await this.inspect(w);
-      return { linked: !!w.linkedPath, path: info.path, present: info.present, deleted: !!info.deleted };
-      });
-      if (snapshot.deleted) return true;
-      if (snapshot.linked) {
-        await this.commit(async data => { const w = this.find(data, projectId ? this.scopedProject(projectId) : null, id); await this.detachLinked(w); w.deletedAt = new Date().toISOString(); });
-      } else {
-        const target = this.location(id, true);
-        if (snapshot.present) { await this.noLinks(snapshot.path); await fs.mkdir(path.dirname(target), { recursive: true }); await fs.rename(snapshot.path, target); }
-        try { await this.commit(data => { this.find(data, projectId ? this.scopedProject(projectId) : null, id).deletedAt = new Date().toISOString(); }); }
-        catch (error) { if (snapshot.present) await fs.rename(target, snapshot.path).catch(() => {}); throw error; }
-      }
-      await this.syncProfiles(await this.read());
-      return true;
     });
   }
-  async restoreParallel(projectId, id) {
-    return this.withWorldLock(id, async () => {
-      await this.mutable([id]);
-      const snapshot = await this.run(async () => {
-      const data = await this.read(), w = this.find(data, projectId ? this.scopedProject(projectId) : null, id), info = await this.inspect(w);
-      if (!info.deleted) return { linked: true, present: false, path: info.path };
-      if (w.purging) throw Error("该存档已开始永久删除，不能恢复，请重试永久删除");
-      return { linked: !!w.linkedPath, present: info.present, inTrash: info.inTrash, path: info.path, ready: info.ready };
-      });
-      if (snapshot.linked || (!snapshot.inTrash && snapshot.present)) {
-        await this.commit(data => { delete this.find(data, projectId ? this.scopedProject(projectId) : null, id).deletedAt; });
-      } else {
-        if (snapshot.present) throw Error("原位置已有数据，不能覆盖恢复");
-        const trash = this.location(id, true);
-        if (snapshot.inTrash) { await this.noLinks(trash); await fs.rename(trash, snapshot.path); }
-        try { await this.commit(data => { delete this.find(data, projectId ? this.scopedProject(projectId) : null, id).deletedAt; }); }
-        catch (error) { if (snapshot.inTrash) await fs.rename(snapshot.path, trash).catch(() => {}); throw error; }
-      }
-      await this.syncProfiles(await this.read());
-      return true;
-    });
-  }
-  async purgeParallel(ids, confirmed) {
+  validatePurgeIds(ids, confirmed) {
     if (confirmed !== true) throw Error("请先确认永久删除存档，此操作不可恢复");
-    if (!Array.isArray(ids) || !ids.length || ids.length > 10000 || new Set(ids).size !== ids.length)
+    if (!Array.isArray(ids) || !ids.length || ids.length > 10000 ||
+        ids.some(id => typeof id !== "string" || !ID.test(id)) || new Set(ids).size !== ids.length)
       throw Error("无效的待删除存档列表");
-    const results = await Promise.all(ids.map(id => this.withWorldLock(id, () => this.purgeOneParallel(id))));
-    return { deleted: results.filter(Boolean).length };
   }
-  async purgeOneParallel(id) {
-    await this.mutable([id]);
-    const snapshot = await this.run(async () => {
-      const data = await this.read(), w = this.find(data, null, id), info = await this.inspect(w);
+  async purgeParallel(ids, confirmed, update = () => {}) {
+    this.validatePurgeIds(ids, confirmed);
+    const results = new Array(ids.length);
+    let cursor = 0, completed = 0;
+    const next = async () => {
+      while (cursor < ids.length) {
+        const index = cursor++, id = ids[index];
+        try {
+          await this.purge([id], confirmed);
+          results[index] = { worldId: id, status: "deleted" };
+        } catch (error) {
+          const { code, blockingPid, blockingSessionId, blockingWorldId, message } = error;
+          results[index] = { worldId: id, status: code === "WORLD_BUSY" ? "blocked" : "failed",
+            code, blockingPid, blockingSessionId, blockingWorldId, message };
+        }
+        completed++;
+        if (completed === ids.length || completed % Math.ceil(ids.length/100) === 0)
+          update({ completed, total:ids.length, message:"已处理 " + completed + " / " + ids.length + " 个存档" });
+      }
+    };
+    await Promise.all(Array.from({length:Math.min(ids.length,4)}, next));
+    const failed = results.filter(item => item.status !== "deleted");
+    const deleted = results.length - failed.length;
+    if (failed.length) {
+      const first = failed.find(item => item.status === "failed") || failed[0];
+      throw Object.assign(Error("已永久删除 " + deleted + " 个，未完成 " + failed.length + " 个。" +
+        failed.slice(0, 3).map(item => item.worldId + " " + item.message).join("；")), {
+        code: first.code, worldId: first.worldId, blockingPid: first.blockingPid,
+        blockingSessionId: first.blockingSessionId, blockingWorldId: first.blockingWorldId, results,
+      });
+    }
+    return { deleted, results };
+  }
+  async purge(ids, confirmed, expectedName) {
+    this.validatePurgeIds(ids, confirmed);
+    const ordered = [...ids].sort();
+    const lock = index => index === ordered.length ? this.purgeLocked(ids, expectedName) :
+      this.withWorldLock(ordered[index], () => lock(index + 1));
+    return lock(0);
+  }
+  async purgeLocked(ids, expectedName) {
+    const before = await this.read();
+    const records = ids.map(id => this.find(before, null, id));
+    const validate = async w => {
+      const info = await this.inspect(w);
       if (!info.deleted) throw Error("只能永久删除回收站中的存档，请刷新后重试");
-      if (w.linkedPath) return { linked: true, name: w.name };
+      if (w.linkedPath) return null;
       if (info.present) throw Error("原位置仍有存档数据，已停止永久删除");
-      const target = this.location(id, true);
+      const target = this.location(w.id, true);
       if (path.dirname(target) !== path.join(this.root, ".trash") || path.dirname(path.dirname(target)) !== this.root)
         throw Error("永久删除路径超出回收站范围");
       if (info.inTrash) await this.noLinks(target);
-      return { target, present: info.inTrash, name: w.name };
-    });
-    await this.commit(async data => {
-      const w = this.find(data, null, id);
-      w.purging = true;
-      w.deletedAt ||= new Date().toISOString();
-    });
-    try {
-      if (snapshot.linked) await this.commit(async data => { const w = this.find(data, null, id); await this.detachLinked(w); });
-      else if (snapshot.present) await fs.rm(snapshot.target, { recursive: true, force: false });
-      await this.commit(data => { data.worlds = data.worlds.filter(item => item.id !== id); });
-      await this.syncProfiles(await this.read());
-      return true;
-    } catch (error) {
-      throw Error(`永久删除“${snapshot.name}”时停止：${error.message}。请刷新回收站检查并重试。`);
+      return info.inTrash ? target : null;
+    };
+    if (expectedName !== undefined && (records.length !== 1 || records[0].name !== expectedName)) throw Error("回收站名称已变化，请重新核对存档");
+    // 整批先检查，单个目标持锁至完成。仅标记和最终登记需要占用索引队列。
+    for (const w of records) {
+      await this.guardTarget(w, "purge");
+      await validate(w);
     }
-  }
-  purge(ids, confirmed) {
-    return this.run(async () => {
-      if (confirmed !== true)
-        throw Error("请先确认永久删除存档，此操作不可恢复");
-      if (
-        !Array.isArray(ids) ||
-        !ids.length ||
-        ids.length > 10000 ||
-        new Set(ids).size !== ids.length
-      )
-        throw Error("无效的待删除存档列表");
-      await this.mutable(ids);
-      const data = await this.read();
-      // Validate the entire confirmed selection before destroying any data.
-      // Never enumerate the trash directory as a source of deletion targets.
-      const validate = async (w) => {
-        const info = await this.inspect(w);
-        if (!info.deleted)
-          throw Error("只能永久删除回收站中的存档，请刷新后重试");
-        if (w.linkedPath) return { target: null, present: false };
-        if (info.present) throw Error("原位置仍有存档数据，已停止永久删除");
-        const target = this.location(w.id, true);
-        if (
-          path.dirname(target) !== path.join(this.root, ".trash") ||
-          path.dirname(path.dirname(target)) !== this.root
-        )
-          throw Error("永久删除路径超出回收站范围");
-        if (info.inTrash) await this.noLinks(target);
-        return { target, present: info.inTrash };
+    let deleted = 0;
+    for (const w of records) {
+      const current = async () => {
+        const data = await this.read();
+        const item = this.find(data, null, w.id);
+        if (JSON.stringify(item) !== JSON.stringify(w)) throw Error("存档登记已变化，请刷新后重试");
+        return data;
       };
-      const records = ids.map((id) => this.find(data, null, id));
-      for (const w of records) await validate(w);
-      let deleted = 0;
-      for (const w of records) {
-        try {
-          await this.mutable([w.id]);
-          await validate(w);
+      try {
+        await this.run(async () => {
+          const data = await current();
+          await this.guardTarget(w, "purge", data);
           if (w.linkedPath) await this.detachLinked(w);
-          // A durable tombstone prevents restoring partially deleted worlds
-          // after an I/O error or application termination. Retrying is safe.
           w.purging = true;
           w.deletedAt ||= new Date().toISOString();
+          Object.assign(this.find(data, null, w.id), w);
           await this.write(data);
-          const { target, present } = await validate(w);
-          if ((await this.read())._revision !== data._revision)
-            throw Error("存档索引已被外部修改，请刷新后重试");
-          if (present) await fs.rm(target, { recursive: true, force: false });
-          data.worlds = data.worlds.filter((item) => item.id !== w.id);
+        });
+        const target = await validate(w);
+        await this.guardTarget(w, "purge");
+        await current();
+        if (target) {
+          await this.safeDirectory(target);
+          await fs.rm(target, { recursive: true, force: false });
+        }
+        await this.run(async () => {
+          const data = await current();
+          data.worlds = data.worlds.filter(item => item.id !== w.id);
           await this.write(data);
           await this.syncProfiles(data);
-          deleted++;
-        } catch (e) {
-          throw Error(
-            `已永久删除 ${deleted} 个存档；处理“${w.name}”时停止：${e.message}。请刷新回收站检查并重试。`,
-          );
-        }
+        });
+        deleted++;
+      } catch (error) {
+        error.message = "已永久删除 " + deleted + " 个存档；处理“" + w.name + "”时停止：" + error.message + "。请刷新回收站检查并重试。";
+        throw error;
       }
-      return { deleted };
-    });
+    }
+    return { deleted };
   }
   copyCurrent(projectId, name, revision) {
     return this.run(async () => {
@@ -909,11 +879,26 @@ class WorldLibrary {
     try { return {source,kind:"archive",metadata:archive.metadata,packs:null,assets:null}; }
     finally { await archive.close(); }
   }
-  async validateAssets(id) {
+  async validateAssets(id, launch) {
     const data = await this.read(), w = this.find(data, null, id), info = await this.inspect(w);
     if (info.deleted || w.copying) throw Error("存档已删除或仍在复制");
-    const assets = await validateWorldAssets(info.path);
+    const packs = launch && await require("./world-packs.cjs").launchAssetPacks(
+      info.path, w.embeddedPacks, launch.included_mod_dirs || [], info.present,
+    );
+    const assets = await validateWorldAssets(info.path, packs);
     return { worldId:id, worldName:w.name, path:info.path, ...assets };
+  }
+  async verifyTestCopy(id, actual, loaded) {
+    const w = this.find(await this.read(), null, id);
+    if (!ID.test(w.testCopy?.sourceWorldId) || w.testCopy.sourceWorldId === id ||
+        w.linkedPath || w.copying || w.deletedAt)
+      throw Error("HEIGHT_PROBE_REQUIRES_TEST_COPY：请用 clone_world 创建 testCopy 测试副本");
+    const info = await this.inspect(w);
+    if (!info.ready || info.deleted || ![actual, loaded].every(p => typeof p === "string" && path.isAbsolute(p)) ||
+        !same(actual, info.path) || !same(await fs.realpath(loaded), info.path) ||
+        await directoryId(info.path) !== w.testCopy.directoryId ||
+        !await this.safeDirectory(path.join(info.path, "db")))
+      throw Error("WORLD_CHANGED：启动目录、游戏实际加载目录与登记的测试副本不一致");
   }
   importWorld(profileId, name, source, mode = "copy", sourceWorldId, options = {}) {
     const run = async () => {
@@ -924,11 +909,11 @@ class WorldLibrary {
         source = info.path;
         mode = "copy";
       }
-      return this.importWorldParallel(profileId, name, source, mode, options.onProgress, sourceWorldId);
+      return this.importWorldParallel(profileId, name, source, mode, options, sourceWorldId);
     };
     return sourceWorldId ? this.withWorldLock(sourceWorldId, run) : run();
   }
-  async importWorldParallel(profileId, name, source, mode, onProgress = () => {}, sourceWorldId) {
+  async importWorldParallel(profileId, name, source, mode, { onProgress = () => {}, testCopy } = {}, sourceWorldId) {
     onProgress({ message: "正在检查导入来源", completed: null, total: null });
     if (!this.reserveWorld) await this.idle(true);
     const automatic = profileId === AUTO_IMPORT_PROFILE,
@@ -1008,12 +993,16 @@ class WorldLibrary {
       const importedPath = mode === "linked" ? source : this.location(id);
       onProgress({ message: "正在校验导入结果", completed: null, total: null });
       await this.noLinks(importedPath);
+      // 只有工具箱完成的显式克隆能获得测试用途，普通导入和再次复制都不继承。
+      const copy = sourceWorldId && testCopy === true && mode === "copy"
+        ? { sourceWorldId, directoryId: await directoryId(importedPath) } : null;
       const embedded = linkedPlan || await inspectWorldPacks(importedPath);
       if (!this.reserveWorld) await this.idle(true);
       else if (lease) await this.mutable(ids, resource);
       if (automatic) createdProfile = await this.createImportProfile(w.name, w.id);
       await this.commit(data => {
         const current = this.find(data, null, id);
+        if (copy) current.testCopy = copy;
         if (embedded) current.embeddedPacks = embedded;
         if (createdProfile) {
           const selected = this.store.project(createdProfile.project.id);

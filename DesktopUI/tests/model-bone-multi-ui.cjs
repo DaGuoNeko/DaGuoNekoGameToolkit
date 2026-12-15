@@ -120,7 +120,12 @@ const { artifactPath, artifactRoot } = require("./fixtures/artifacts.cjs");
     await page.locator(".model-props").evaluate(node => node.scrollTo(0, 0)); await capture("bone-properties-small-light");
     assert.equal(await page.locator(".model-multi-properties .model-vec input").evaluateAll(nodes => nodes.length === 6 && nodes.every(node => { const a = node.getBoundingClientRect(), b = node.closest(".model-props").getBoundingClientRect(); return a.width >= 40 && a.left >= b.left && a.right <= b.right; })), true);
     assert.deepEqual(errors, []);
-    console.log("PASS 未保存导出、写入失败重试、切模型清选择、重启和窄窗浅色布局");
+    await fs.appendFile(file, "\n// external revision\n");
+    const external = await fs.readFile(file);
+    await button("保存模型").click();
+    await page.getByText(/文件已变化，请重新读取/).waitFor();
+    assert.deepEqual(await fs.readFile(file), external);
+    console.log("PASS 未保存导出、写入失败重试、切模型清选择、重启、窄窗浅色布局和外部冲突保护");
     await fs.writeFile(artifactPath("outputs/result.json"), JSON.stringify({ passed: true, scenarios: 4, errors }, null, 2), "utf8"); console.log(artifactRoot);
   } catch (error) { if (page) await capture("failure").catch(() => {}); throw error; }
   finally { await close(); }

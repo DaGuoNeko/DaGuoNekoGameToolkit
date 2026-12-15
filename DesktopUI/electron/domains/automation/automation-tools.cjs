@@ -17,8 +17,9 @@ const previewView = { ...previewSize, view: { enum: ["perspective", "south", "no
 const previewModel = { ...previewView, path: text(4096), worldId: text(), identifier: text(128), texturePath: text(4096), displaySlot: { enum: require("../../../shared/model-display.cjs").displaySlots.map(([key]) => key) } };
 const previewTime = { time: { type: "number", minimum: 0, maximum: 60 }, queries: { type: "object", additionalProperties: false, properties: Object.fromEntries(require("../../../shared/molang-context.cjs").queryFields.map(field => ["query." + field.key, field.type === "boolean" ? { enum: [0, 1] } : { type: "number", minimum: field.min, maximum: field.max }])) } };
 const terrainTask = { instanceId: text(), requestId: text(), taskId: text(), externalDataRoot: text(4096), confirmed: { const: true } };
+const terrainSession = { ...terrainTask, ...target };
 const terrainRegion = {
-  ...terrainTask,
+  ...terrainSession,
   sourceDimension: dimensionId,
   x1: { type: "integer", minimum: -30000000, maximum: 30000000 },
   y1: { type: "integer", minimum: -4096, maximum: 4096 },
@@ -28,7 +29,7 @@ const terrainRegion = {
   z2: { type: "integer", minimum: -30000000, maximum: 30000000 },
 };
 const terrainPlacement = {
-  ...terrainTask,
+  ...terrainSession,
   targetDimension: dimensionId,
   targetX: { type: "integer", minimum: -30000000, maximum: 30000000 },
   targetY: { type: "integer", minimum: -4096, maximum: 4096 },
@@ -86,7 +87,7 @@ function tool(
   };
 }
 const tools = [
-  tool("capture_skin_preview", "截取已保存 NPC 皮肤的三维静止姿势，支持六向/透视/四视图；使用实际皮肤 PNG，无几何体时明确失败。自定义 NPC 为单贴图几何预览，不代表游戏槽位或材质已生效。", { ...previewView, id: text(160) }, ["id"], true),
+  tool("capture_skin_preview", "截取已保存皮肤的三维预览。可指定 list_skin_targets 中的动作名和秒数，或用 textureSlot 对照内置槽位贴图。每次展示一个槽位，不模拟游戏材质叠加。", { ...previewView, id: text(160), animation: text(128), time: previewTime.time, textureSlot:text(80) }, ["id"], true),
   tool("capture_model_preview", "截取已保存模型及分面贴图的效果图。texturePath 可指定默认贴图，省略时未绑定面显示无贴图材质；view=four 为顶/透视/前/右。包含来源摘要，不读取编辑器未保存草稿。", previewModel, ["path", "identifier"], true),
   tool("capture_texture_preview", "截取已保存 PNG 的合成效果；同时提供 modelPath 和 identifier 可叠加该模型的 UV 轮廓，保留透明度。", { ...previewSize, path: text(4096), worldId: text(), modelPath: text(4096), identifier: text(128) }, ["path"], true),
   tool("capture_animation_preview", "按指定时间截取已保存模型的动画姿势。queries 为显式模拟 Molang 查询；不播放声音、不发射粒子、不执行指令。未知查询或不支持的动画字段明确失败。", { ...previewModel, ...previewTime, animationPath: text(4096), animationId: text(128) }, ["path", "identifier", "animationPath", "animationId"], true),
@@ -139,6 +140,7 @@ const tools = [
     "launch_world",
     "用存档已绑定配置启动主机，本次运行开启调试模组与 MCP，不改配置模板。内置 MCDK 配合具备 isolatedHost 能力的构建支持多个不同存档同时运行；同一存档禁止重复启动。先检查 toolbox_status.capabilities.isolatedWorldHosts 与 gameVersions，再按返回的 sessionId/generation 分别控制；list_clients.storageMode 是本次实际隔离模式。sharedSources 提示共用源码；若需要独立修改源码，请使用不同目录或工作副本。重复启动请求复用 requestId。",
     { instanceId: text(), requestId: text(), worldId: text(),
+      assetDigest: { type:"string", pattern:"^[0-9a-f]{64}$", description:"report 模式必须传入本次 validate_world_assets 返回的 digest，资源变化需重新确认。" },
       assetPreflight: {enum:["strict","report"],description:"默认 strict 阻止静态资源问题；report 仅记录预检结果后尝试启动，需要 confirmed=true，不代表资源已修复。"},
       confirmed: {type:"boolean"},
     },
@@ -146,9 +148,10 @@ const tools = [
   ),
   tool(
     "client_logs",
-    "读取指定会话最近日志，不切换用户界面。afterId 可用于增量读取，环形缓存最多 2000 条。",
+    "读取指定会话脚本日志，channel=game 读取原版游戏日志与采集状态。afterId 可用于增量读取，环形缓存最多 2000 条。",
     {
       sessionId: text(),
+      channel: {enum:["script","game"]},
       afterId: { type: "integer", minimum: 0 },
       limit: { type: "integer", minimum: 1, maximum: 500 },
     },
@@ -318,40 +321,49 @@ const tools = [
   ),
   tool("create_project", "新建或复制启动配置；模组目录再用 update_project 设置。", {...operation,name:text(80),copyId:text()}, ["instanceId","requestId","confirmed","name"]),
   tool("inspect_world_source", "只读检查导入来源、包和元数据，不登记存档或创建配置。", {source:text(4096)}, ["source"], true),
-  tool("validate_world_assets", "启动前扫描指定存档的 PNG 结构、JSON/JSONC 空资源路径和可解析资源引用；不会启动游戏或修改文件。", {worldId:text()}, ["worldId"], true),
+  tool("validate_world_assets", "按存档绑定的启动配置扫描有效模组、PNG 数据和资源引用，返回错误、提示及 digest；不会启动游戏或修改文件。", {worldId:text()}, ["worldId"], true),
   tool("inspect_world_packs", "只读浏览存档内置模组、清单启用状态及 UUID/版本/依赖静态诊断，不代表游戏实际加载成功。编辑和重绑在工具箱存档模组窗口确认。", {worldId:text()}, ["worldId"], true),
-  tool("clone_world", "复制已登记且停止的存档为独立数据副本，自动创建干净配置；外部模组源码不会被复制。", {...operation,worldId:text(),name:text(80),profileId:text()}, ["instanceId","requestId","confirmed","worldId","name"]),
+  tool("clone_world", "复制已登记且停止的存档，默认创建干净配置，外部模组源码不会被复制。仅在明确允许高度探针临时写入的新副本上指定 testCopy:true。", {...operation,worldId:text(),name:text(80),profileId:text(),testCopy:{type:"boolean"}}, ["instanceId","requestId","confirmed","worldId","name"]),
+  tool("recycle_world", "将指定存档移入回收站。原目录模式只移除登记入口，原存档不移动。", {...operation,worldId:text()}, ["instanceId","requestId","confirmed","worldId"]),
+  tool("restore_world", "恢复指定回收站登记，目标已占用或原位置冲突时停止。", {...operation,worldId:text()}, ["instanceId","requestId","confirmed","worldId"]),
+  tool("purge_world", "永久删除指定回收站副本。原目录只移除登记。必须确认清单中的存档 ID 和名称。", {...operation,worldId:text(),name:text(80)}, ["instanceId","requestId","confirmed","worldId","name"]),
   tool("preview_world_launch", "只读检查存档的有效启动版本、版本来源和主机模式。实际启动仍核对存档占用、配置和资源。", {worldId:text()}, ["worldId"], true),
   tool("probe_dimension_runtime", "读取游戏当前或指定维度的实际运行边界。GetChunkMinPos/GetChunkMaxPos 绑定玩家所在维度，并返回候选 Y 的方块读取；指定 dimension 时会尝试传送并在结束时恢复原维度和位置。", {
     ...target, instanceId: text(), requestId: text(), confirmed: { const: true }, dimension: dimensionId,
     candidateY: { type: "array", maxItems: 32, items: { type: "integer", minimum: -4096, maximum: 4096 } },
   }, ["sessionId", "generation", "instanceId", "requestId", "confirmed"], true),
-  tool("probe_build_height", "仅在 isolated 会话中测试候选 Y 是否可读写：保存原方块，写入测试方块并回读，最后恢复原状态。默认拒绝共享存档，返回 before/write/readback/restored。", {
-    ...target, instanceId: text(), requestId: text(), confirmed: { const: true }, dimension: dimensionId,
-    candidateY: { type: "array", minItems: 1, maxItems: 16, items: { type: "integer", minimum: -4096, maximum: 4096 } },
-  }, ["sessionId", "generation", "instanceId", "requestId", "confirmed", "dimension", "candidateY"], false),
+  tool("probe_build_height", "仅接受 clone_world(testCopy:true) 新建的测试副本 worldId 和对应 isolated 主机。先保存全部原状态，再逐点试写、回读并核验恢复。含方块实体或流体时拒绝。仅 ok:true 表示全部通过，失败请核查 restored，结果不明不得自动重放。", {
+    ...target, worldId: text(), instanceId: text(), requestId: text(), confirmed: { const: true }, dimension: dimensionId,
+    candidateY: { type: "array", uniqueItems: true, minItems: 1, maxItems: 16, items: { type: "integer", minimum: -4096, maximum: 4096 } },
+  }, ["sessionId", "generation", "worldId", "instanceId", "requestId", "confirmed", "dimension", "candidateY"], false),
   tool("terrain_prepare", "建立地形导入任务并准备 Java、基岩或旧版 Alpha .schematic 来源副本。Java 和 schematic 需要 Chunker CLI JAR；schematic 的来源坐标从 0,0,0 开始，维度为 0。可用 externalDataRoot 指定独立任务目录。", {
     instanceId: text(), requestId: text(), confirmed: { const: true }, kind: { enum: ["java", "bedrock", "schematic"] }, name: text(60), source: text(4096), targetWorldId: text(), chunkerJar: text(4096), externalDataRoot: text(4096),
   }, ["instanceId", "requestId", "confirmed", "kind", "name", "source", "targetWorldId"]),
-  tool("terrain_capture_source", "在来源会话的实际 sourceDimension 读取指定区域，持久化快照和写入前数据，供后续预览和导入使用。", terrainRegion, ["instanceId", "requestId", "taskId", "confirmed", "sourceDimension", "x1", "y1", "z1", "x2", "y2", "z2"]),
-  tool("terrain_preview", "在目标会话的实际 targetDimension 生成导入预览，支持目标坐标或 offset、覆盖/保留和是否导入空气；未确认前不写入目标。", terrainPlacement, ["instanceId", "requestId", "taskId", "confirmed", "targetDimension", "policy", "includeAir"]),
-  tool("terrain_apply", "应用当前地形预览。写入前检查目标会话、维度和预览身份，结果不确定时保留批次记录且不自动重放。", {...terrainTask, previewId: text()}, ["instanceId", "requestId", "taskId", "confirmed", "previewId"]),
-  tool("terrain_rollback", "撤销当前地形批次，按写入前快照逆序恢复；需要目标仍在导入时维度并明确确认。", terrainTask, ["instanceId", "requestId", "taskId", "confirmed"]),
+  tool("terrain_start_source", "启动当前任务的来源副本。轮询 terrain_status 至 source-running，按 sourceSessionId 确认玩家和 generation。", terrainTask, ["instanceId","requestId","taskId","confirmed"]),
+  tool("terrain_capture_source", "在来源会话的实际 sourceDimension 读取指定区域，持久化快照和写入前数据，供后续预览和导入使用。", terrainRegion, ["instanceId", "requestId", "taskId", "confirmed", "sessionId", "generation", "sourceDimension", "x1", "y1", "z1", "x2", "y2", "z2"]),
+  tool("terrain_source_done", "采集完成后停止本任务来源会话，等待 source-saved。", terrainSession, ["instanceId", "requestId", "taskId", "confirmed", "sessionId", "generation"]),
+  tool("terrain_start_target", "来源停止后备份并启动目标存档。轮询 terrain_status 至 target-running，再核对 targetSessionId 和 generation。", terrainTask, ["instanceId","requestId","taskId","confirmed"]),
+  tool("terrain_preview", "在目标会话的实际 targetDimension 生成导入预览，支持目标坐标或 offset、覆盖/保留和是否导入空气；未确认前不写入目标。", terrainPlacement, ["instanceId", "requestId", "taskId", "confirmed", "sessionId", "generation", "targetDimension", "policy", "includeAir"]),
+  tool("terrain_apply", "应用当前地形预览。写入前检查目标会话、维度和预览身份，结果不确定时保留批次记录且不自动重放。", {...terrainSession, previewId: text()}, ["instanceId", "requestId", "taskId", "confirmed", "sessionId", "generation", "previewId"]),
+  tool("terrain_verify_target", "保存退出并用 terrain_start_target 重新启动后，逐项比对本次写入或撤销的状态。等待 busy:false 后查看 verification，不重放写入。", terrainSession, ["instanceId","requestId","taskId","confirmed","sessionId","generation"]),
+  tool("terrain_rollback", "撤销当前地形批次，按写入前快照逆序恢复；需要目标仍在导入时维度并明确确认。", terrainSession, ["instanceId", "requestId", "taskId", "confirmed", "sessionId", "generation"]),
   tool("terrain_status", "读取架构导入任务状态、阶段、进度、预览计数、备份位置和 externalDataRoot；不会启动游戏或修改存档。", { instanceId: text(), taskId: text(), externalDataRoot: text(4096) }, ["instanceId", "taskId"], true),
   tool("list_content", "只读扫描已登记模组或指定存档的包内容，返回摘要、来源、包和问题，不含贴图预览。", { worldId: text(), packId: text(256) }, [], true),
   tool("read_content", "分页读取内容扫描。view=entries 是物品、方块、实体、模型、动画和粒子；view=files 是内容文件。每次都重新扫描。", {
     worldId: text(), packId: text(256), view: { enum: ["entries", "files"] }, type: text(32),
     query: { type: "string", maxLength: 256 }, offset: { type: "integer", minimum: 0 }, limit: { type: "integer", minimum: 1, maximum: 100 },
   }, [], true),
+  tool("import_bbmodel", "将内嵌的 Blockbench 工程 JSON 导入独立草稿，保留原始工程。受 MCP 请求大小限制，大工程请用界面导入。", {...operation,project:{type:"object"}}, ["instanceId","requestId","confirmed","project"]),
+  tool("export_bbmodel", "导出已保存的指定几何、动画、控制器和可选默认贴图，返回工程 JSON。只读取已登记来源。", {path:text(4096),identifier:text(128),worldId:text(),texturePath:text(4096),revision:text(64)}, ["path","identifier","revision"], true),
   tool("list_models", "列出工具箱模型草稿和已登记模组中的几何文件。只在存档里的模型用 read_content 查找，再带 worldId 读取。", {}, [], true),
   tool("read_geometry", "读取 list_models 或内容扫描返回的几何文件，包含骨骼、立方体、定位器、网格、分面贴图和显示槽位。不能读取未登记路径。", { path: text(4096), worldId: text() }, ["path"], true),
-  tool("save_geometry", "按标识符写回骨骼、贴图尺寸和 dgn_display，并留下 .bak。面级 dgn_texture 只允许 list_textures 返回的模型内 PNG 相对路径，尺寸须一致。不新建几何文件。", {
-    ...operation, path: text(4096), worldId: text(), identifier: text(128),
+  tool("save_geometry", "使用 read_geometry 返回的文件 revision 和标识符写回骨骼、贴图尺寸和 dgn_display，并留下 .bak。面级 dgn_texture 只允许 list_textures 返回的模型内 PNG 相对路径，尺寸须一致。不新建几何文件。", {
+    ...operation, path: text(4096), worldId: text(), identifier: text(128), revision: text(64),
     bones: { type: "array", maxItems: 400, items: { type: "object" } },
     textureWidth: { type: "integer" }, textureHeight: { type: "integer" }, display: { type: "object" },
-  }, ["instanceId", "requestId", "confirmed", "path", "identifier", "bones"]),
+  }, ["instanceId", "requestId", "confirmed", "path", "identifier", "bones", "revision"]),
   tool("create_model", "在工具箱模型草稿目录新建几何文件，不写入已登记模组。同一次重试必须复用 requestId。", { ...operation, identifier: text(80) }, ["instanceId", "requestId", "confirmed"]),
-  tool("delete_model", "删除 list_models 返回的几何文件。草稿目录里没有其他几何文件时，连同该草稿文件夹删除。", { ...operation, path: text(4096) }, ["instanceId", "requestId", "confirmed", "path"]),
+  tool("delete_model", "删除 list_models 返回的整个几何文件，确认 geometryCount 和 revision。保留独立备份、草稿及贴图。", { ...operation, path:text(4096), revision:text(64) }, ["instanceId","requestId","confirmed","path","revision"]),
   tool("list_textures", "列出模型附近已登记的 PNG 贴图，最多 40 张。relative 字段只在模型目录内提供，可用于面级 dgn_texture 分配。", { path: text(4096), worldId: text() }, ["path"], true),
   tool("read_texture", "读取 PNG。图片在 image 内容里，文本含 path、revision 和图层。保存时把图片重新组成 data:image/png;base64 数据。", { path: text(4096), worldId: text() }, ["path"], true),
   tool("save_texture", "按 read_texture 的 revision 写回 PNG 和图层。revision 不符时不覆盖文件。", {
@@ -373,11 +385,11 @@ const tools = [
     ...operation, modelPath: text(4096), worldId: text(), name: text(80),
   }, ["instanceId", "requestId", "confirmed", "modelPath"]),
   tool("read_animation", "读取一个动画及其骨骼、声音、粒子和指令效果轨道。省略 id 时返回文件中的第一个。", { path: text(4096), worldId: text(), id: text(128) }, ["path"], true),
-  tool("save_animation", "按动画 ID 写回动画对象，保留文件中的其他动画，并留下 .bak。", {
-    ...operation, path: text(4096), worldId: text(), id: text(128), animation: { type: "object" },
-  }, ["instanceId", "requestId", "confirmed", "path", "id", "animation"]),
+  tool("save_animation", "使用 read_animation 返回的文件 revision 和动画 ID 写回动画对象，保留文件中的其他动画，并留下 .bak。", {
+    ...operation, path: text(4096), worldId: text(), id: text(128), revision: text(64), animation: { type: "object" },
+  }, ["instanceId", "requestId", "confirmed", "path", "id", "animation", "revision"]),
   tool("create_animation", "在模型同目录新建动画文件。同名文件已存在时拒绝。", { ...operation, modelPath: text(4096), worldId: text(), name: text(64) }, ["instanceId", "requestId", "confirmed", "modelPath"]),
-  tool("delete_animation", "删除一个动画。文件里只剩这一个时删除整个文件。", { ...operation, path: text(4096), worldId: text(), id: text(128) }, ["instanceId", "requestId", "confirmed", "path", "id"]),
+  tool("delete_animation", "按 read_animation 的 revision 删除一个动画，保留独立备份。最后一个动画会移除整个动画文件。", { ...operation, path:text(4096), worldId:text(), id:text(128), revision:text(64) }, ["instanceId","requestId","confirmed","path","id","revision"]),
   tool("rename_animation", "重命名动画 ID，并同步同一目录里的客户端实体和动画控制器引用。", {
     ...operation, path: text(4096), worldId: text(), id: text(128), name: text(64),
   }, ["instanceId", "requestId", "confirmed", "path", "id", "name"]),
@@ -387,7 +399,7 @@ const tools = [
     version: { type: "array", minItems: 3, maxItems: 3, items: { type: "integer", minimum: 0 } },
   }, ["instanceId", "requestId", "confirmed", "directory", "manifestFile", "name", "version"]),
   tool("list_skins", "列出工具箱里的 NPC 皮肤草稿，不含图片。", {}, [], true),
-  tool("list_skin_targets", "列出可选 NPC 目标模型和默认贴图槽。", {}, [], true),
+  tool("list_skin_targets", "列出 NPC 目标模型、全部贴图槽、几何与默认贴图可用性，以及可预览的动作名称、时长与循环信息。", {}, [], true),
   tool("read_skin", "读取一张 NPC 皮肤 PNG。过大的图片会拒绝，请在界面查看。", { id: text(160) }, ["id"], true),
   tool("create_skin", "按名称、作者和目标模型新建一张空白 NPC 皮肤。不导入外部图片或 ZIP。", {
     ...operation, name: text(120), author: text(120), targetIdentifier: text(160), textureSlot: text(80),

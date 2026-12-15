@@ -348,6 +348,28 @@ test("corrupt download is removed and cannot produce an install plan", async (t)
   await assert.rejects(service.install(), /请先下载更新/);
 });
 
+test("official manifest network reset falls back once without accepting malformed responses", async t => {
+  let fallback = 0, broken = false;
+  const service = await fixture(t,async url=>{
+    if (url.includes("releases?")) return Response.json([]);
+    if (url.endsWith("/latest.json")) {
+      if (broken) return Response.json({ version:"invalid" });
+      throw Error("net::ERR_CONNECTION_RESET");
+    }
+    assert.equal(url,endpoint+"/releases/latest");
+    fallback++;
+    return Response.json(release());
+  });
+  service.config.feedUrl="https://github.com/"+repository+"/releases/latest/download/latest.json";
+  const state=await service.check();
+  assert.equal(state.phase,"available");
+  assert.equal(state.canDownload,false);
+  assert.equal(fallback,1);
+  broken=true;
+  assert.equal((await service.check()).phase,"error");
+  assert.equal(fallback,1);
+});
+
 test("a fresh checkout has a public update feed without credentials", () => {
   const config = require("../electron/domains/update/update-config.cjs");
   assert.equal(config.repository, repository);

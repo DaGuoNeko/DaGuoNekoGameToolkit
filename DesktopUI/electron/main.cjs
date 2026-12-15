@@ -115,7 +115,7 @@ const modLibrary = new ModLibrary(store, profiles);
 const { ContentIndex } = require("./domains/profiles/content-index.cjs");
 const contentIndex = new ContentIndex(modLibrary);
 const { importModelProject, prepareModelProject, writeModelProject } = require("./domains/profiles/model-projects.cjs");
-const { resolveWorld, runContentCommand } = require("./domains/profiles/content-commands.cjs");
+const { resolveWorld, runContentCommand, affectedSessions } = require("./domains/profiles/content-commands.cjs");
 const { PreviewWindow } = require("./domains/automation/preview-window.cjs");
 const previewWindow = new PreviewWindow(__dirname);
 const { GameOptions } = require("./domains/game/game-options.cjs");
@@ -675,13 +675,17 @@ async function dispatch(method, args, source = win) {
     case "mods.save":
       return modLibrary.save(args);
     case "mods.remove":
-      return modLibrary.remove(args.id, args.revision);
+      return modLibrary.remove(args.id, args.revision, directory => {
+        const active = affectedSessions(launcher, directory);
+        if (active.length) throw Error("正在使用该模组的会话仍在运行，请先退出相关会话 " +
+          active.map(row=>row.worldName || row.profileName || row.id).join("、"));
+      });
     case "mods.import-profiles":
       return modLibrary.importProfiles(args.revision);
     case "mods.add-directories":
       return modLibrary.addDirectories(args.directories, args.revision);
     case "content.scan": {
-      return runContentCommand(method, args, { modLibrary, contentIndex, worlds, studioRoot: path.join(dataRoot, "model-studio") });
+      return runContentCommand(method, args, { modLibrary, contentIndex, worlds, sessions:launcher, studioRoot: path.join(dataRoot, "model-studio") });
     }
     case "content.read-layouts":
       return store.readModelLayouts();
@@ -717,7 +721,7 @@ async function dispatch(method, args, source = win) {
     case "content.delete-animation":
     case "content.rename-animation":
     case "content.duplicate-animation": {
-      return runContentCommand(method, args, { modLibrary, contentIndex, worlds, studioRoot: path.join(dataRoot, "model-studio") });
+      return runContentCommand(method, args, { modLibrary, contentIndex, worlds, sessions:launcher, studioRoot: path.join(dataRoot, "model-studio") });
     }
     case "content.export-project": {
       const selectedWorld = await resolveWorld(worlds, args.worldId);
@@ -768,6 +772,8 @@ async function dispatch(method, args, source = win) {
       return architectureImport.call("preview", args);
     case "architecture.paste":
       return architectureImport.call("targetPaste", args);
+    case "architecture.verify-target":
+      return architectureImport.call("verifyTarget", args);
     case "architecture.revoke":
       return architectureImport.call("revoke", args);
     case "architecture.stop":
@@ -892,21 +898,22 @@ async function dispatch(method, args, source = win) {
       }
       return previews;
     }
-    case "launch.start": {
+    case "launch.start":
+    case "launch.quick": {
+      const quick = method === "launch.quick";
       const worldId = args.worldId || null;
-      if (args.assetPreflight === "report" && args.confirmed !== true)
-        throw Error("请先确认仅记录资源预检后尝试启动");
-      return launcher.start(args.profileId || args.id, worldId, null, worldId ? {
-        beforeStart: async () => {
-          const assets = await launcher.checkWorldAssets(worldId, args.assetPreflight);
-          if (!assets.ok) activityCenter.event({ method: "launch.start", level: "warning", message: `确认忽略 ${assets.errorCount} 项资源预检问题后启动` });
+      if (args.assetPreflight === "report" && (args.confirmed !== true || !/^[a-f0-9]{64}$/.test(args.assetDigest || "")))
+        throw Error("请先确认本次资源预检结果");
+      return launcher.start(quick ? null : args.profileId || args.id, worldId, null, worldId || quick ? {
+        ...(quick ? { quickTest: { modIds: args.modIds, revision: args.revision } } : {}),
+        beforeStart: async config => {
+          const assets = await launcher.checkWorldAssets(worldId, args.assetPreflight, config, args.assetDigest);
+          if (!assets.ok || assets.warningCount) activityCenter.event({ method, level: "warning",
+            message: "资源检查发现 " + assets.warningCount + " 项提示，确认继续的错误 " + assets.errorCount + " 项",
+            details: { worldId, ...assets } });
         },
       } : null);
     }
-    case "launch.quick":
-      return launcher.start(null, args.worldId, null, {
-        quickTest: { modIds: args.modIds, revision: args.revision },
-      });
     case "launch.blank":
       return launcher.startBlank(args.userName);
     case "launch.hosts":
@@ -1022,6 +1029,8 @@ async function dispatch(method, args, source = win) {
     }
     case "worlds.sync-pack-versions":
       return worlds.syncPackVersions(args.worldId, args.confirmed === true, args.revision);
+    case "worlds.inspect-assets":
+      return launcher.inspectWorldAssets(args.worldId);
     case "worlds.inspect-pack-health":
       return worlds.inspectPackHealth(args.worldId);
     case "worlds.rebind-pack-uuids":
@@ -1055,8 +1064,8 @@ async function dispatch(method, args, source = win) {
     case "worlds.recycle":
       if (args.background === true)
         return activityCenter.background("worlds.recycle", ({ update }) => worlds.recycle(
-          args.projectId, args.worldId, args.confirmed === true, { parallel: true },
-        ), { projectId: args.projectId, message: "等待删除任务开始" });
+          args.projectId, args.worldId, args.confirmed === true, { onProgress: update },
+        ), { projectId: args.projectId, worldId: args.worldId, message: "等待删除任务开始" });
       return worlds.recycle(
         args.projectId,
         args.worldId,
@@ -1065,12 +1074,12 @@ async function dispatch(method, args, source = win) {
     case "worlds.restore":
       if (args.background === true)
         return activityCenter.background("worlds.restore", ({ update }) => worlds.restore(
-          args.projectId, args.worldId, { parallel: true },
-        ), { projectId: args.projectId, message: "等待恢复任务开始" });
+          args.projectId, args.worldId, { onProgress: update },
+        ), { projectId: args.projectId, worldId: args.worldId, message: "等待恢复任务开始" });
       return worlds.restore(args.projectId, args.worldId);
     case "worlds.purge":
       if (args.background === true)
-        return activityCenter.background("worlds.purge", () => worlds.purgeParallel(args.worldIds, args.confirmed), { message: "等待永久删除任务开始" });
+        return activityCenter.background("worlds.purge", ({update}) => worlds.purgeParallel(args.worldIds, args.confirmed, update), { message: "等待永久删除任务开始" });
       return worlds.purge(args.worldIds, args.confirmed);
     case "worlds.folder": {
       const dir = await worlds.run(() =>
@@ -1107,18 +1116,27 @@ async function dispatch(method, args, source = win) {
       try {
         let cached;
         const result = await worldDataJobs.render(args.requestId, { scope: args.scope || "all" }, async () => {
-          let location = args.source;
+          let location = args.source, packContext;
           if (args.worldId) {
             const record = worlds.find(await worlds.read(), null, args.worldId), info = await worlds.inspect(record);
             if (info.deleted || !info.ready || !info.present) throw Error("存档尚未生成或已移除");
             location = info.path;
+            const active = launcher.workers.find(w => w.session?.running && w.session.worldId === record.id);
+            const snapshot = active?.sourceSnapshot || await profiles.read(record.profileId || record.projectId).catch(() => null);
+            if (snapshot?.config) {
+              const config = active ? snapshot.config : require("./domains/profiles/profiles.cjs").resolvePaths(snapshot.config,
+                snapshot.project.baseDirectory || snapshot.project.root);
+              packContext = { basis:active ? "运行快照" : "绑定配置",
+                entries:(config.included_mod_dirs || []).filter(item=>item.enabled!==false)
+                  .map(item=>typeof item === "string" ? item : item.toolbox_source_path || item.path) };
+            }
           }
           if (typeof location !== "string" || !path.isAbsolute(location)) throw Error("请选择存档来源");
           const identity = args.worldId ? undefined : await fileSelections.require(location, ["directory", "archive"]);
           if (args.summaryOnly && worldDataResults.has(args.reuseRequestId)) {
             cached = await worldDataStore.request("summary", { requestId: args.reuseRequestId }).catch(() => null);
           }
-          return { source: location, identity, reuseFingerprint: cached?.source === location && cached.scope === (args.scope || "all") ? cached.fingerprint : undefined };
+          return { source: location, identity, packContext, reuseFingerprint: cached?.source === location && cached.scope === (args.scope || "all") ? cached.fingerprint : undefined };
         });
         if (result.reused && cached) {
           activityCenter.finish(task.id, "success");
@@ -1206,7 +1224,7 @@ async function dispatch(method, args, source = win) {
     }
     case "map-preview.render": {
       const browserWindow = source;
-      return mapPreviewJobs.render(args.requestId,{format:args.format||"auto",dimension:args.dimension||"overworld",bounds:args.bounds,chunks:args.chunks,relief:args.relief??true},async()=>{
+      return mapPreviewJobs.render(args.requestId,{format:args.format||"auto",dimension:args.dimension||"overworld",bounds:args.bounds,chunks:args.chunks,centerX:args.centerX??0,centerZ:args.centerZ??0,relief:args.relief??true},async()=>{
         let mapSource=args.source;
         if(args.worldId) {
           const record=worlds.find(await worlds.read(),null,args.worldId),info=await worlds.inspect(record);
@@ -1455,7 +1473,8 @@ else {
           createImportProfile: (name, worldId) =>
             profiles.createAutomatic(name.slice(0, 68) + "（自动匹配）", worldId),
           profiles,
-          profileInUse: async (id) => !!(dirty || launcher?.starting || launcher?.profileRunning(id) || await gameProcesses.any()),
+          profileInUse: id => !!(dirty || launcher?.profileRunning(id) || store.projectQueues.has(id) ||
+            launcher?.pendingStarts.some(entry => entry.profileId === id || !entry.profileId)),
           onProfilesChanged: () => {
             if (win && !win.isDestroyed()) win.webContents.send("automation-data-changed", {method:"worlds.profiles"});
           },
@@ -1764,7 +1783,7 @@ else {
           return { ok: true, result };
         } catch (error) {
           if (!error?.activityLogged)
-            activityCenter.event({ method, projectId: args.projectId || args.profileId || null, level: ["WORLD_BUSY", "STALE_GENERATION"].includes(error.code) ? "warning" : "error", details: { sessionId:args.sessionId, worldId:args.worldId, code:error.code, blockingPid:error.blockingPid, phase:error.phase || method, elapsedMs:error.elapsedMs ?? Date.now()-started }, source: method === "update.check" && args.automatic === true ? "system" : "ui", message: method === "debug.execute" ? (error.code === "STALE_GENERATION" ? error.message : "游戏代码执行失败") : "失败：" + method + "：" + (error.message || String(error)) });
+            activityCenter.event({ method, projectId: args.projectId || args.profileId || null, level: ["WORLD_BUSY", "STALE_GENERATION"].includes(error.code) ? "warning" : "error", details: { sessionId:args.sessionId, worldId:args.worldId, code:error.code, blockingPid:error.blockingPid, blockingSessionId:error.blockingSessionId, blockingWorldId:error.blockingWorldId, phase:error.phase || method, elapsedMs:error.elapsedMs ?? Date.now()-started }, source: method === "update.check" && args.automatic === true ? "system" : "ui", message: method === "debug.execute" ? (error.code === "STALE_GENERATION" ? error.message : "游戏代码执行失败") : "失败：" + method + "：" + (error.message || String(error)) });
           return { ok: false, error: error.message };
         }
       });

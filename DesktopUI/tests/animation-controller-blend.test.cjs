@@ -39,12 +39,22 @@ test("override clears only affected channels and follows explicit list order", (
   assert.deepEqual(before.r, [[0, 0, 0, 55]]);
 });
 
+test("animation weights compose with state weights using the clip clock and survive exchange",()=>{
+  const source={...a,blend_weight:"q.anim_time"};
+  const pose=controllerPose(controller([{"animation.a":0.5}]),"default",{"animation.a":controllerClip(source)},1.5);
+  assert.equal(pose.weights[0].weight,0.25);
+  assert.equal(pose.clip.bones.body.r[0][3],7.5);
+  const model=exportProject({identifier:"geometry.weight",textureWidth:16,textureHeight:16,bones:[{name:"body",cubes:[]}],animations:{"animation.a":source}});
+  assert.equal(importProject(model).animations["animation.a"].blend_weight,"q.anim_time");
+  assert.throws(()=>controllerClip({...a,blend_weight:2}),/权重/);
+});
+
 test("invalid weights, missing clips, invalid expressions and unsupported timing fail explicitly", () => {
   for (const weight of [-0.1, 1.1, NaN, "query.is_moving", "1 / 0", "q.anim_time"]) {
     assert.throws(() => controllerPose(controller([{ "animation.a": weight }]), "default", clips, 2));
   }
   assert.throws(() => controllerPose(controller(["animation.missing"]), "default", clips, 0), /未加载/);
-  for (const field of ["blend_weight", "start_delay", "loop_delay", "anim_time_update"]) assert.throws(() => controllerClip({ ...a, [field]: 1 }), /暂不支持/);
+  for (const field of ["start_delay", "loop_delay", "anim_time_update"]) assert.throws(() => controllerClip({ ...a, [field]: 1 }), /暂不支持/);
   assert.throws(() => controllerClip({ ...a, bones: { body: { relative_to: {} } } }), /骨骼通道/);
   for (const value of [null, 1, []]) assert.throws(() => controllerClip(value), /动画数据无效/);
   assert.throws(() => controllerPose(controller(["animation.a"]), "default", { "animation.a": controllerClip({ bones: { body: { position: [1e9, 0, 0] } } }) }, 0), /超限/);

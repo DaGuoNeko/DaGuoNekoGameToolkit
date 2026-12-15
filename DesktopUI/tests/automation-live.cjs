@@ -41,9 +41,14 @@ const { artifactRoot, testResultsRoot } = require("./fixtures/artifacts.cjs");
     const options=await call("read_game_options");await call("update_game_options",{revision:options.revision,overrides:{gfx_max_framerate:"30",audio_main:"0"}});
     await record("source",await call("inspect_world_source",{source}));
     const imported=await call("import_world",{...base,requestId:"import",name:"MCP copy",source,mode:"copy"});
-    const clone=await call("clone_world",{...base,requestId:"clone",name:"MCP clone",worldId:imported.world.id});
+    const clone=await call("clone_world",{...base,requestId:"clone",name:"MCP clone",worldId:imported.world.id,testCopy:true});
     assert.notEqual(imported.world.id,clone.world.id);
     await record("import-clone",{original:imported.world.id,clone:clone.world.id});
+    if (process.env.DGN_SCHEMATIC_LIVE === "1") {
+      await require("./fixtures/terrain-schematic.cjs").checkSchematic(call,base,root,clone.world.id,record);
+      report.passed=true;
+      return;
+    }
     const launch=await call("launch_world",{instanceId:status.instanceId,requestId:"launch",worldId:clone.world.id});
     const sessionId=launch.client.sessionId;
     let ready;
@@ -57,6 +62,10 @@ const { artifactRoot, testResultsRoot } = require("./fixtures/artifacts.cjs");
     }
     assert(ready.ready,JSON.stringify(ready));await record("ready",ready);
     const target={sessionId,generation:ready.generation};
+    const height=await call("probe_build_height",{...base,...target,worldId:clone.world.id,requestId:"height",dimension:0,candidateY:[100,101]});
+    await record("height",height);
+    assert.equal(height.ok,true);
+    assert.deepEqual(height.restored.map(r=>r.block),height.before.map(r=>r.block));
     const secondLaunch=await call("launch_world",{instanceId:status.instanceId,requestId:"second-host",worldId:imported.world.id});
     let secondReady;
     for(let i=0;i<90;i++){
@@ -67,6 +76,14 @@ const { artifactRoot, testResultsRoot } = require("./fixtures/artifacts.cjs");
     }
     assert(secondReady.ready);assert.notEqual(secondReady.gamePid,ready.gamePid);
     await record("second-host",secondReady);
+    if (process.env.DGN_DUAL_HOST_SOAK === "1") {
+      await require("./fixtures/dual-hosts.cjs").dualHosts(data,status,[
+        {sessionId,worldId:clone.world.id,gamePid:ready.gamePid},
+        {sessionId:secondReady.sessionId,worldId:imported.world.id,gamePid:secondReady.gamePid},
+      ],record);
+      report.passed=true;
+      return;
+    }
     await record("assertions",await call("list_client_assertions",target));
     let capture;
     for(let i=0;i<8;i++){

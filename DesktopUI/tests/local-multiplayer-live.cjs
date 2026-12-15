@@ -33,8 +33,8 @@ const { artifactRoot, testResultsRoot } = require("./fixtures/artifacts.cjs");
   assert(version, "Real-game acceptance requires a registered isolated engine");
   const nonce = crypto.randomBytes(4).toString("hex");
   const root = path.join(artifactRoot, "data");
-  // Match the game's Python loader path depth; keep MCDK deployment below MAX_PATH.
-  const data = path.join(os.homedir(), ".dgv", "live-" + nonce);
+  // 仅在本轮任务目录内生成独立用户数据。
+  const data = path.join(artifactRoot, "live-" + nonce);
   await fs.mkdir(root, { recursive: true });
   const moduleName = "localLive" + nonce + "Scripts",
     packId = crypto.randomUUID(),
@@ -177,44 +177,15 @@ const { artifactRoot, testResultsRoot } = require("./fixtures/artifacts.cjs");
           id: guest?.sessionId,
           phase: guest?.autoJoin?.phase,
         });
-      if (guest?.running && [16, 24].includes(n)) {
-        try {
-          const tools = (
-            await call("list_client_mcdk_tools", {
-              sessionId: guest.sessionId,
-              generation: guest.generation,
-            })
-          ).tools;
-          if (tools.some((t) => t.name === "capture_game_window")) {
-            const capture = await client.callTool(
-              {
-                name: "call_client_mcdk_tool",
-                arguments: {
-                  sessionId: guest.sessionId,
-                  generation: guest.generation,
-                  name: "capture_game_window",
-                  arguments: {},
-                },
-              },
-              undefined,
-              { timeout: 10000 },
-            );
-            for (const [i, item] of capture.content.entries())
-              if (item.type === "image")
-                await fs.writeFile(
-                  path.join(root, `guest-${c.label}-${n}-${i}.jpg`),
-                  Buffer.from(item.data, "base64"),
-                );
-          }
-        } catch (e) {
-          await record("capture-unavailable", e.message);
-        }
-      }
       if (guest?.autoJoin?.phase === "joined") {
         assert.equal(guest.autoJoin.hostSessionId, c.hostId);
         assert.equal(guest.storageMode, "isolated");
         assert.equal(guest.engineDigest, digest);
         assert.equal(guest.engineVersion, version);
+        await record("host-verified-" + c.label, {sessionId:guest.sessionId,hostSessionId:c.hostId});
+        // 入房回执由服务端给出，客户端可能仍在加载资源。先只读观察，进入世界后再读取模组。
+        const state=await call("wait_client_ready",{sessionId:guest.sessionId,generation:guest.generation,timeoutMs:60000});
+        assert(state.ready, "来宾入房后尚未就绪 "+state.blockers.join(","));
         return;
       }
       if (
@@ -222,7 +193,8 @@ const { artifactRoot, testResultsRoot } = require("./fixtures/artifacts.cjs");
         (!guest.running ||
           ["failed", "needs_attention"].includes(guest.autoJoin?.phase))
       )
-        throw Error(JSON.stringify(guest.autoJoin));
+        throw Error(guest.autoJoin ? JSON.stringify(guest.autoJoin) :
+          "来宾启动未完成，已停止。请核对本次测试的 launch.joined 事件和玩家名设置结果");
       if (!guest && n > 2 && (await page.getByRole("alert").count()))
         throw Error(
           (await page.getByRole("alert").allTextContents()).join("\n"),
@@ -277,6 +249,10 @@ const { artifactRoot, testResultsRoot } = require("./fixtures/artifacts.cjs");
     assert.equal((await call("list_worlds")).worlds.length, 2);
     assert(status.capabilities.isolatedHostGameVersions.includes(version));
     assert(status.capabilities.gameVersions.some(profile => profile.digest === digest && profile.isolatedHost && profile.isolatedClient));
+    const gameOptions=await call("read_game_options");
+    await call("update_game_options",{revision:gameOptions.revision,overrides:{
+      gfx_max_framerate:"30",gfx_viewdistance:"64",audio_main:"0",
+    }});
     cases[0].hostId = (
       await call("launch_world", {
         instanceId: status.instanceId,
@@ -357,6 +333,7 @@ const { artifactRoot, testResultsRoot } = require("./fixtures/artifacts.cjs");
     await page.getByRole("button", { name: "启动并加入", exact: true }).click();
     await joined(cases[0]);
     await record("guest-A-joined", await read(cases[0].guestId));
+    assert.equal((await ready(cases[1].hostId)).engineDigest, digest);
     cases[1].guestId = (
       await call("launch_joined_client", {
         instanceId: status.instanceId,

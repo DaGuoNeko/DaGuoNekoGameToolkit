@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { FlyingAnimation, IdleAnimation, RunningAnimation, SkinViewer, WalkingAnimation, WaveAnimation } from "skinview3d";
 import { Button, ErrorBox, Field, Modal, Select } from "../../app/ui.jsx";
 import { NpcModelView, npcClipsFor, npcModelFor, npcSlotTexture, npcTextureFor } from "./npc-model-view.jsx";
-import modelSlots from "./npc-slots.json";
+import modelSlots from "../../../shared/skins/npc-slots.json";
 
 const api = (method, args) => window.toolkit.call(method, args);
 const PARTS = [

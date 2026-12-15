@@ -43,7 +43,7 @@ async function ownedLogFiles(
     ));
   } catch (error) {
     stdout = error.stdout;
-    if (!stdout) throw Error("原版日志归属检查失败：" + error.message);
+    if (!stdout) throw Error("原版日志归属检查失败：" + (error.killed ? "助手执行超时" : error.code || "助手未返回结果"));
   }
   const result = JSON.parse(stdout);
   if (!result.ok) throw Error("原版日志归属检查失败：" + result.error);
@@ -254,7 +254,7 @@ class GameLogs {
       const r = worker.session.running ? this.record(worker) : this.records.get(worker.session.id);
       if (!r || r.finished || r.pending || r.finishing) return;
       if (!worker.session.running) return this.finish(r.id);
-      if (Date.now() < r.retryAt) return;
+      if (worker.stopping || worker.session.playerNameStatus === "applying" || Date.now() < r.retryAt) return;
       r.pending = this.poll(worker, r).finally(() => { r.pending = null; });
       return r.pending;
     }));
@@ -277,20 +277,12 @@ class GameLogs {
       }
       if (Date.now() - r.discoveredAt >= this.discoveryInterval) {
         r.discoveredAt = Date.now();
-        let directory = r.directory || this.directory;
-        let owned = await this.discover(
-          this.runtime,
-          directory,
-          worker,
-          identity,
-        );
         const privateDirectory =
           worker.worlds?.appDataOverride &&
-          path.join(
-            worker.worlds.appDataOverride,
-            "MinecraftPE_Netease",
-            "logs",
-          );
+          path.join(worker.worlds.appDataOverride, "MinecraftPE_Netease", "logs");
+        // 独立主机优先查自己的日志目录。首次未发现文件时再核对共享位置。
+        let directory = r.directory || privateDirectory || this.directory;
+        let owned = await this.discover(this.runtime, directory, worker, identity);
         if (!owned.files.length) {
           for (const candidate of [
             ...new Set([this.directory, privateDirectory].filter(Boolean)),
@@ -388,6 +380,8 @@ class GameLogs {
         r.failure = null;
       }
     } catch (error) {
+      // 进程在查询途中正常退出时交由 finishRecord 收尾，不把退出记成新一轮采集失败。
+      if (this.closed || r.finishing || worker.stopping || !worker.session?.running) return;
       r.phase = "error";
       r.message = error.message;
       const now = Date.now(), last = r.failure;

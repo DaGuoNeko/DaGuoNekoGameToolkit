@@ -23,6 +23,14 @@ function adaptiveProfile(file, digest) {
     label: "自动探测联机 · 隔离待验证",
   };
 }
+function engineCapabilities(profile) {
+  const verified = byHash.get(profile?.digest);
+  return {
+    autoJoin: verified?.autoJoin ? "verified" : profile?.adaptive ? "probe" : "unavailable",
+    isolatedHost: verified?.isolatedHost ? "verified" : "unavailable",
+    isolatedClient: verified?.isolatedClient ? "verified" : "unavailable",
+  };
+}
 function profileForDigest(digest) {
   const profile = byHash.get(digest);
   return profile ? { digest, ...profile } : null;
@@ -56,6 +64,7 @@ async function inspectEngine(file) {
   const value = {
     file: real,
     digest,
+    capabilities:engineCapabilities(profile),
     version: profile?.version || null,
     profile,
   };
@@ -63,4 +72,4 @@ async function inspectEngine(file) {
   cache.set(key, { stamp: fingerprint, value });
   return structuredClone(value);
 }
-module.exports = { profileForDigest, profilesForDiscovery, inspectEngine };
+module.exports = { profileForDigest, profilesForDiscovery, inspectEngine, engineCapabilities };

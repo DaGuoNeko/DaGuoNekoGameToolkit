@@ -6,6 +6,7 @@ import { useWorldData } from "./use-world-data.jsx";
 import { MapPreview } from "./map-preview.jsx";
 import { WorldPacks } from "./world-packs.jsx";
 import { ArchitectureImport } from "./architecture-import.jsx";
+import { AssetReport } from "./asset-report.jsx";
 const noMarkers = [];
 
 export function WorldWorkspace({ world, worlds, initialTab = "overview", request, overview, actions, primaryAction, onBack, onSettings, onChanged, onImport, running, onActivity, onBrowseContent }) {
@@ -21,7 +22,7 @@ export function WorldWorkspace({ world, worlds, initialTab = "overview", request
   const source = world ? { source: world.path, worldId: world.id } : external;
   const dataLoad = useWorldData({ ...source, snapshot, onSnapshot: setSnapshot, observe: tab === "data" && !terrain, enabled: !world || world.ready !== false && world.present !== false && !world.deleted });
   const data = dataLoad.data;
-  const tabs = world ? [["overview", "概览"], ["map", "地图"], ["data", "世界数据"], ["packs", "模组"], ["settings", "设置"]] : [["map", "地图"], ["data", "世界数据"]];
+  const tabs = world ? [["overview", "概览"], ["map", "地图"], ["data", "世界数据"], ["packs", "模组"], ["assets", "资源诊断"], ["settings", "设置"]] : [["map", "地图"], ["data", "世界数据"]];
   const navigate = next => { setTerrain(null); setTab(next); };
   return <div className="world-workspace">
     <nav className="world-workspace-nav" aria-label="存档位置">
@@ -39,6 +40,7 @@ export function WorldWorkspace({ world, worlds, initialTab = "overview", request
         initialDimension={focus?.dimension || source.dimension || mapState?.dimension || "overworld"} onObject={id => { setSelected(id); setTab("data"); }} onTerrain={setTerrain} onClose={world ? () => navigate("overview") : onBack} />}
       {tab === "data" && <WorldData key={source.source} {...source} data={data} load={dataLoad} onData={setSnapshot} selectedId={selected} onSelected={setSelected} onSource={setExternal} onLocate={object => { setFocus({ position: object.position, dimension: ["overworld", "nether", "the_end"][object.dimension] }); setTab("map"); }} />}
       {tab === "packs" && world && <WorldPacks inline world={world} running={running} onChanged={onChanged} onImport={onImport} onContent={mod => onBrowseContent?.({ worldId: world.id, worldName: world.name, packId: (mod.packIds || [mod.packId]).filter(Boolean).join(","), packName: mod.name || mod.packName })} onClose={() => navigate("overview")} />}
+      {tab === "assets" && world && <AssetReport key={world.id} worldId={world.id} />}
       {tab === "settings" && world && <><section className="section"><h2>存档设置</h2><p>世界选项、启动配置绑定与自动操作归当前存档。启动配置是可复用模板，修改后影响下一次运行。</p><Button primary onClick={onSettings}>编辑存档设置</Button></section>{actions}</>}
     </>}
   </div>;

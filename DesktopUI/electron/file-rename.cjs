@@ -8,7 +8,7 @@ async function targetIdentity(file) {
   catch (error) { if (error.code === "ENOENT") return null; throw error; }
 }
 
-async function renameWithRetry(from, to) {
+async function renameWithRetry(from, to, recheck) {
   const source = await inspectSelection(from);
   const target = await targetIdentity(to);
   const parents = await Promise.all([...new Set([path.dirname(from), path.dirname(to)])].map(directory => inspectSelection(directory, "directory")));
@@ -19,6 +19,7 @@ async function renameWithRetry(from, to) {
       if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(error.code) || attempt === waits.length) throw error;
       // 只重试未成功的重命名，不删目标，不重复业务写入；持续占用仍明确失败。
       await delay(waits[attempt]);
+      await recheck?.();
       await verifySelection(source);
       for (const parent of parents) await verifySelection(parent);
       const current = await targetIdentity(to);

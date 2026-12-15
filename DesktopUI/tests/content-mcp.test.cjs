@@ -82,6 +82,65 @@ test("model creation replays the same request and skin reads return an image", a
   }
 });
 
+test("MCP requires current animation revisions, keeps adjacent clips and rejects a removed ID", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "dgn-clip-mcp-"));
+  t.after(async () => {
+    assert.equal(await fs.realpath(root), root);
+    assert.equal(path.dirname(root), await fs.realpath(os.tmpdir()));
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const file = path.join(root, "test.animation.json");
+  const before = '\uFEFF{\r\n// keep\r\n"animations":{"animation.a":{"loop":true},"animation.b":{"loop":false}}\r\n}';
+  await fs.writeFile(file, before);
+  const router = new AutomationRouter({ modLibrary: { list: async () => ({ mods: [] }) }, contentIndex: { scan: async () => ({}) }, studioRoot: root });
+  const args = { path: file, id: "animation.a" };
+  const loaded = json(await router.call("read_animation", args));
+  const write = { ...args, instanceId: router.instanceId, confirmed: true, requestId: "save", animation: { loop: false } };
+  await assert.rejects(router.call("save_animation", write), /参数/);
+  const saved = json(await router.call("save_animation", { ...write, revision: loaded.revision }));
+  assert.equal(saved.revision, json(await router.call("read_animation", args)).revision);
+  assert.equal(await fs.readFile(file + ".bak", "utf8"), before);
+  assert.ok((await fs.readFile(file, "utf8")).startsWith('\uFEFF{\r\n// keep'));
+  await assert.rejects(router.call("save_animation", { ...write, revision: loaded.revision, requestId: "stale" }), /已变化/);
+  await assert.rejects(router.call("save_animation", { ...write, id: "missing", revision: saved.revision, requestId: "missing" }), /没有这个动画/);
+  await assert.rejects(router.call("read_animation", { ...args, id: "missing" }), /没有这个动画/);
+  assert.deepEqual(json(await router.call("read_animation", { ...args, id: "animation.b" })).animation, { loop: false });
+});
+
+test("shared source edits are scoped to active overlapping sessions", async () => {
+  const { affectedSessions } = require("../electron/domains/profiles/content-commands.cjs");
+  const root=path.resolve("test","mod"), file=path.join(root,"models","file.json");
+  const workers=[root,path.join(root,"models"),root+"2",root].map((dir,i)=>({
+    session:{id:String(i), running:i!==3, sourceRoots:[dir]},
+  }));
+  const sessions={workers};
+  assert.deepEqual(affectedSessions(sessions,file).map(s=>s.id),["0","1"]);
+  await assert.rejects(runContentCommand("content.save-geometry",{path:file},{sessions}),/多个运行会话/);
+  assert.deepEqual(affectedSessions(sessions,path.join(root+"2","x")), [workers[2].session]);
+});
+
+test("Blockbench MCP exchange creates independent drafts and checks source revision", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(),"dgn-exchange-"));
+  t.after(async () => {
+    assert.equal(await fs.realpath(root),root);
+    assert.equal(path.dirname(root),await fs.realpath(os.tmpdir()));
+    await fs.rm(root,{recursive:true,force:true});
+  });
+  const router = new AutomationRouter({modLibrary:{list:async()=>({mods:[]})},contentIndex:{},studioRoot:root});
+  const base = {instanceId:router.instanceId,confirmed:true};
+  const model = json(await router.call("create_model",{...base,requestId:"new",identifier:"geometry.demo"}));
+  const doc = json(await router.call("read_geometry",{path:model.path}));
+  const args = {path:model.path,identifier:model.identifier,revision:doc.revision};
+  await assert.rejects(router.call("export_bbmodel",{...args,revision:"stale"}),/已变化/);
+  const {project} = json(await router.call("export_bbmodel",args));
+  const request={...base,requestId:"restore",project};
+  const imported = json(await router.call("import_bbmodel",request));
+  assert.notEqual(imported.path,model.path);
+  assert.equal(imported.identifier,model.identifier);
+  assert.deepEqual(json(await router.call("import_bbmodel",request)),imported);
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(path.dirname(imported.path),"source.bbmodel"),"utf8")),project);
+});
+
 test("controller MCP tools reuse the model path guard and revision save", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "dgn-mcp-controller-"));
   const geo = path.join(root, "model.geo.json");

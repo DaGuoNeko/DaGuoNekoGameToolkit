@@ -41,7 +41,7 @@ export function ModelControllerPreview({ document, id, state, animations, worldI
     if (queries.current.error) throw Error(queries.current.error);
     const pose = controllerPose(document.animation_controllers[id], session.state, session.clips, session.time, session.transition, queries.current.context);
     const animation = pose.weights.map(row => row.id + (row.weight === 1 ? "" : " × " + Number(row.weight.toFixed(3)))).join(" + ");
-    setStatus({ state: session.state, animation, time: session.time, transition: pose.transition, completion: pose.completion });
+    setStatus({ state: session.state, cues:pose.cues, animation, time: session.time, transition: pose.transition, completion: pose.completion });
     onFrame({ clip: pose.clip, time: pose.time });
   };
   const pause = (hit = "") => { cancelAnimationFrame(live.current.frame); setPlaying(false); setBreakpointHit(hit); setNextRun(null); };
@@ -129,6 +129,12 @@ export function ModelControllerPreview({ document, id, state, animations, worldI
     {status && <p role="status" aria-label="动画完成状态">已播过一轮：{status.completion.finished}/{status.completion.total} · 任一：{status.completion.queries["query.any_animation_finished"] ? "是" : "否"} · 全部：{status.completion.queries["query.all_animations_finished"] ? "是" : "否"}</p>}
     {status?.transition && <p role="status" aria-label="状态过渡进度">{status.transition.from} → {status.transition.to} · {Math.round(status.transition.progress * 100)}%</p>}
     {error && <p role="alert">{error}</p>}
+    {!!status?.cues?.length && <details className="model-texture-note" aria-label="效果轨道提示">
+      <summary>附近的效果事件 · {status.cues.length} 条</summary>
+      {status.cues.map((cue,i) => <p key={i} title={cue.animation}>
+        {cue.upcoming ? "即将到达" : "已到达"} · {cue.time} 秒 · {cue.state} · {cue.type === "sound_effects" ? "声音" : cue.type === "particle_effects" ? "粒子" : "时间轴"} · {cue.label}
+      </p>)}
+    </details>}
     <ModelControllerConditions inspection={inspection} />
     <ModelControllerTrace records={session?.trace} />
     <p className="model-texture-note">动画完成条件由播放时长自动计算，循环动画播过首轮也算完成。按列表顺序混合；未提供或未知的查询会停止预览，不执行事件、声音或粒子。</p>

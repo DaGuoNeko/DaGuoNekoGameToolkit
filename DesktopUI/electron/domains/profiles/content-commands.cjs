@@ -14,8 +14,24 @@ async function resolveWorld(worlds, worldId) {
   return { record, root: info.path };
 }
 
+function affectedSessions(sessions, file) {
+  if (!sessions?.workers || typeof file !== "string") return [];
+  const path = require("node:path");
+  if (!path.isAbsolute(file)) return [];
+  const { overlappingPaths } = require("../worlds/world-path.cjs");
+  return sessions.workers.filter(w => w.session?.running || w.stopping).map(w => w.session)
+    .filter(session => session?.sourceRoots?.some(root => overlappingPaths(root,file)));
+}
+
 async function runContentCommand(method, args = {}, deps) {
   const { modLibrary, contentIndex, worlds, studioRoot } = deps;
+  if (/^content\.(save|delete|rename|duplicate|create)-/.test(method)) {
+    const target = method === "content.save-manifest" ? args.directory : method.startsWith("content.create-") ? args.modelPath : args.path;
+    const affected = affectedSessions(deps.sessions,target);
+    if (affected.length > 1)
+      throw Error("该源码正由多个运行会话共用，保存会影响 " + affected.map(row => row.worldName || row.profileName || row.id).join("、") +
+        "。请先切换独立源码副本或退出其他共用会话");
+  }
   if (method === "content.scan") {
     const selected = await resolveWorld(worlds, args.worldId);
     if (!selected) return contentIndex.scan();
@@ -28,7 +44,9 @@ async function runContentCommand(method, args = {}, deps) {
   }
   if (method === "content.list-models") return listModels(modLibrary, studioRoot);
   if (method === "content.create-model") return createModel(args, studioRoot);
-  if (method === "content.delete-model") return deleteModel(modLibrary, args.path, studioRoot);
+  if (["content.delete-model","content.delete-animation"].includes(method) && !/^[0-9a-f]{64}$/.test(args.revision || ""))
+    throw Error("请先刷新文件并确认删除范围");
+  if (method === "content.delete-model") return deleteModel(modLibrary, args.path, studioRoot, args.revision);
   const selected = await resolveWorld(worlds, args.worldId);
   const root = selected?.root || null;
   if (method === "content.create-texture") return createTexture(modLibrary, args, root, studioRoot);
@@ -52,4 +70,4 @@ async function runContentCommand(method, args = {}, deps) {
   throw Error("未知的内容操作");
 }
 
-module.exports = { resolveWorld, runContentCommand };
+module.exports = { resolveWorld, runContentCommand, affectedSessions };

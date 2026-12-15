@@ -2,9 +2,9 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const models = require("../shared/skins/npc-models.json");
 const textures = require("../shared/skins/npc-textures.json");
-const animations = require("../src/features/skins/npc-animations.json");
-const slots = require("../src/features/skins/npc-slots.json");
-const slotTextures = require("../src/features/skins/npc-slot-textures.json");
+const animations = require("../shared/skins/npc-animations.json");
+const slots = require("../shared/skins/npc-slots.json");
+const slotTextures = require("../shared/skins/npc-slot-textures.json");
 const { sampleTrack, pickDefault } = require("../src/features/skins/npc-clip.cjs");
 
 test("custom npc geometries used by skin targets are bundled", () => {

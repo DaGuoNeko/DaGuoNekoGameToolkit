@@ -163,6 +163,101 @@ function fixture() {
   return { router, workers, bridges, calls };
 }
 const json = (value) => JSON.parse(value.content[0].text);
+test("height writes require a registered test clone, matching live world and stable host", async t => {
+  const { router, workers, bridges } = fixture();
+  const { WorldLibrary } = require("../electron/domains/worlds/worlds.cjs");
+  const { levelData } = require("./fixtures/zip.cjs");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "dgn-height-"));
+  t.after(async () => {
+    assert.equal(await fs.realpath(root), root);
+    assert.equal(path.dirname(root), await fs.realpath(os.tmpdir()));
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const source = path.join(root, "original");
+  await fs.mkdir(path.join(source, "db"), { recursive: true });
+  await fs.writeFile(path.join(source, "level.dat"), levelData());
+  router.store.project = () => ({ id: "profile", root });
+  const worlds = router.worlds = new WorldLibrary(router.store, path.join(root, "worlds"));
+  const base = { instanceId: router.instanceId, confirmed: true };
+  const original = json(await router.call("import_world", { ...base, name: "original", profileId: "profile",
+    source, mode: "linked", requestId: "original" })).world;
+  const clone = async (id, testCopy, worldId = original.id) => json(await router.call("clone_world", {
+    ...base, requestId: id, name: "测试副本", profileId: "profile", worldId, testCopy,
+  })).world;
+  const copy = await clone("test", true);
+  const plain = await clone("plain", false, copy.id);
+  const list = json(await router.call("list_worlds")).worlds;
+  assert.equal(list.find(w => w.id === copy.id).testCopyOf, original.id);
+  assert.equal(list.find(w => w.id === plain.id).testCopyOf, null);
+  const session = workers[0].session, dir = worlds.location(copy.id), mount = path.join(root, "mount");
+  await fs.symlink(dir, mount, "junction");
+  const args = { ...base, sessionId: session.id, generation: 4, dimension: 0, candidateY: [100], worldId: copy.id };
+  let requests = 0, writes = 0, loaded = mount, response = { ok: true }, afterReady;
+  const call = (options = {}) => router.call("probe_build_height", { ...args, requestId: "p" + ++requests, ...options });
+  router.debug.code = async (id, generation, code, client, guard) => {
+    guard();
+    if (client) {
+      assert.match(code, /get_level_path/);
+      return { world: "fixture", worldPath: loaded, playerId: "123", position: [0,4,0], topUI: "hud_screen" };
+    }
+    assert.match(code, /DGN_BUILD_HEIGHT_PROBE/);
+    afterReady?.();
+    guard();
+    writes++;
+    return response;
+  };
+  Object.assign(session, { storageMode: "isolated", role: "world", worldId: copy.id, actualWorldPath: dir });
+  await assert.rejects(call({ worldId: undefined }), /参数/);
+  await assert.rejects(call({ candidateY: [1,1] }), /参数/);
+  await assert.rejects(call({ confirmed: false }), /参数/);
+  await assert.rejects(call({ generation: 3 }), /generation/);
+  await assert.rejects(call({ worldId: original.id }), /ISOLATED_SESSION/);
+  for (const change of [{role:"menu"}, {storageMode:"shared"}, {actualWorldPath:null}, {externalDataRoot:root}]) {
+    const prior = { ...session };
+    Object.assign(session, change);
+    await assert.rejects(call(), /ISOLATED_SESSION/);
+    Object.assign(session, prior);
+    delete session.externalDataRoot;
+  }
+  for (const worldId of [original.id, plain.id]) {
+    session.worldId = worldId;
+    session.actualWorldPath = loaded = worldId === original.id ? source : worlds.location(worldId);
+    await assert.rejects(call({ worldId }), /REQUIRES_TEST_COPY/);
+  }
+  session.worldId = copy.id;
+  await assert.rejects(call(), /WORLD_CHANGED/);
+  session.actualWorldPath = dir;
+  await assert.rejects(call(), /WORLD_CHANGED/);
+  loaded = mount;
+  afterReady = () => { bridges[0].stateSequence++; };
+  await assert.rejects(call(), /WORLD_CHANGED/);
+  afterReady = null;
+  assert.equal(writes, 0);
+  assert.equal(json(await call({ requestId: "probe" })).ok, true);
+  assert.equal(json(await call({ requestId: "probe" })).ok, true);
+  assert.equal(writes, 1);
+  response = { ok: false, restored: [{ y: 100, ok: false }] };
+  const failure = await call();
+  assert.equal(failure.isError, true);
+  assert.deepEqual(json(failure), response);
+  response = null;
+  await assert.rejects(call(), /HEIGHT_PROBE_UNKNOWN/);
+  assert.equal(writes, 3);
+  await fs.rename(dir, path.join(root, "saved"));
+  await fs.cp(source, dir, { recursive: true });
+  await assert.rejects(call(), /WORLD_CHANGED/);
+  assert.equal(writes, 3);
+});
+test("game log queries stay scoped to the requested session and report recovery state",async()=>{
+  const {router}=fixture();
+  const args={sessionId:"client2",channel:"game",afterId:2};
+  await assert.rejects(router.call("client_logs",args),/原版日志/);
+  router.sessions.gameLogs={snapshot:id=>({phase:"capturing",logs:[{id:1,text:"old"},{id:3,text:id}]})};
+  const response=json(await router.call("client_logs",args));
+  assert.equal(response.phase,"capturing");
+  assert.deepEqual(response.logs,[{id:3,text:"client2"}]);
+});
+
 test("MCP accepts int32 custom dimension IDs such as 818555435", () => {
   const { validate } = require("../electron/domains/automation/automation-tools.cjs");
   validate("probe_dimension_runtime", { sessionId: "client1", generation: 1, instanceId: "instance", requestId: "dimension", confirmed: true, dimension: 818555435 });
@@ -170,12 +265,14 @@ test("MCP accepts int32 custom dimension IDs such as 818555435", () => {
 });
 test("asset preflight report mode requires explicit confirmation and retains its findings", async () => {
   const {router,calls}=fixture();
-  router.worlds.validateAssets=async()=>({ok:false,digest:"fixture-digest",errors:[{type:"fixture_warning"}]});
+  router.worlds.validateAssets=async()=>({ok:false,digest:"a".repeat(64),errors:[{type:"fixture_warning"}]});
   const args={instanceId:router.instanceId,worldId:"world"};
   await assert.rejects(router.call("launch_world",{...args,requestId:"strict"}),/PREFLIGHT_FAILED/);
   await assert.rejects(router.call("launch_world",{...args,requestId:"unconfirmed",assetPreflight:"report"}),/确认/);
+  await assert.rejects(router.call("launch_world",{...args,requestId:"changed",assetPreflight:"report",confirmed:true,assetDigest:"0".repeat(64)}), /PREFLIGHT_FAILED/);
   assert.equal(calls.length,0);
-  const result=json(await router.call("launch_world",{...args,requestId:"confirmed",assetPreflight:"report",confirmed:true}));
+  await assert.rejects(router.call("launch_world",{...args,requestId:"missing",assetPreflight:"report",confirmed:true}), /assetDigest/);
+  const result=json(await router.call("launch_world",{...args,requestId:"confirmed",assetPreflight:"report",confirmed:true,assetDigest:"a".repeat(64)}));
   assert.equal(calls.length,1);assert.equal(result.assetPreflight.errorCount,1);assert.equal(result.assetPreflight.ok,false);
 });
 test("MCP reports isolated engine versions and the actual running compatibility reason", async () => {
@@ -188,7 +285,7 @@ test("MCP reports isolated engine versions and the actual running compatibility 
     "3.10.0.448891",
     "3.10.0.467018",
   ]);
-  assert.equal(status.capabilities.terrainAutomation.buildHeightProbe, "isolated_only");
+  assert.equal(status.capabilities.terrainAutomation.buildHeightProbe, "isolated_test_copy_only");
   const largeDimension = await router.call("toolbox_status", {});
   assert.equal(JSON.parse(largeDimension.content[0].text).online, true);
   workers[0].session.storageMode = "shared";
@@ -197,6 +294,17 @@ test("MCP reports isolated engine versions and the actual running compatibility 
   assert.equal(clients[0].storageMode, "shared");
   assert.equal(clients[0].isolationReason, workers[0].session.isolationReason);
   assert.equal(clients[1].isolationReason, null);
+});
+
+test("a live probe cannot promote an unknown engine based on readiness or a display version",async()=>{
+  const {router,workers}=fixture();
+  workers[0].session.engineProfile={adaptive:true,autoJoin:true,isolatedHost:true,isolatedClient:true,digest:"unknown"};
+  const {engine}=json(await router.call("client_readiness",{sessionId:"client1",generation:4}));
+  assert.equal(engine.observed.player,true);
+  assert.equal(engine.observed.window,true);
+  assert.equal(engine.allowed.isolatedHost,"unavailable");
+  assert.equal(engine.allowed.isolatedClient,"unavailable");
+  assert.equal(engine.allowed.autoJoin,"probe");
 });
 
 test("automation publishes the same registered capabilities and immutable session identity", async () => {

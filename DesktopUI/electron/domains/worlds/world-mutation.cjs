@@ -12,10 +12,15 @@ async function verifiedWorker(workers, process) {
 }
 
 async function assertWorldMutation(sessions, gameProcesses, ids, resource) {
-  const independent = ["import", "clone"].includes(resource?.operation) &&
-    path.isAbsolute(resource.source) && path.isAbsolute(resource.target);
-  const blocked = (message, pid) => Object.assign(Error(message), { code: "WORLD_BUSY", blockingPid: pid });
-  const overlaps = actual => overlappingPaths(resource.source, actual) || overlappingPaths(resource.target, actual);
+  const copying = ["import", "clone"].includes(resource?.operation);
+  const independent = (copying || ["recycle", "restore", "purge"].includes(resource?.operation)) &&
+    path.isAbsolute(resource.source || "") && path.isAbsolute(resource.target || "");
+  const blocked = (message, pid, worker) => Object.assign(Error(message + (pid ? "（PID " + pid + "）" : "")), {
+    code: "WORLD_BUSY", blockingPid: pid, worldId: ids[0], blockingSessionId: worker?.session?.id,
+    blockingWorldId: worker ? worker.session?.worldId : pid ? undefined : sessions?.startingWorld?.worldId,
+  });
+  const overlaps = actual => overlappingPaths(resource.source, actual) || overlappingPaths(resource.target, actual) ||
+    (resource.registrationOnly && overlappingPaths(resource.linkedPath, actual));
   const check = () => {
     const workers = (sessions?.workers || []).filter(w => w.session?.running || w.stopping);
     if (sessions?.starting) {
@@ -23,34 +28,37 @@ async function assertWorldMutation(sessions, gameProcesses, ids, resource) {
       if (!independent || !start?.worldId || ids.includes(start.worldId))
         throw blocked("正在启动或停止游戏，请稍后再管理存档");
       // 未发布隔离目录或新进程尚未登记时，等本次启动结束再按实际路径判断。
-      if (!start.actualWorldPath || workers.some(w => !w.session?.storageMode)) return start.settled;
+      if (!start.actualWorldPath || workers.some(w => !w.session?.storageMode)) {
+        if (!resource.inQueue && start.settled) return start.settled;
+        throw blocked("尚不能确认启动目录，请稍后重试");
+      }
       if (overlaps(start.actualWorldPath)) throw blocked("来源或目标与正在启动的存档重叠");
     }
     if (sessions?.stopping && (!independent || !workers.some(w => w.stopping)))
       throw blocked("正在启动或停止游戏，请稍后再管理存档");
-    if (workers.some((w) => ids.includes(w.session?.worldId)))
-      throw blocked("该存档正在运行，请先保存并退出该存档");
-    if (workers.some((w) => w.session?.storageMode !== "isolated"))
-      throw blocked(
-        "共享模式或菜单客户端仍在运行，无法确认存档占用，请先退出这些客户端",
-      );
-    if (independent && workers.some(({ session }) => !session.actualWorldPath || overlaps(session.actualWorldPath)))
-      throw blocked("来源或目标与活动存档重叠，或无法确认活动目录");
+    for (const worker of workers) {
+      const w = worker.session;
+      if (ids.includes(w?.worldId)) throw blocked("该存档正在运行，请先保存并退出该存档", null, worker);
+      if (w?.storageMode !== "isolated")
+        throw blocked("共享模式或菜单客户端仍在运行，无法确认存档占用，请先退出这些客户端", null, worker);
+      if (independent && (!w.actualWorldPath || overlaps(w.actualWorldPath)))
+        throw blocked("来源或目标与活动存档重叠，或无法确认活动目录", null, worker);
+    }
     if (resource?.lease?.active === false) throw blocked("存档锁已释放，请重新检查来源");
   };
   for (;;) {
     const pending = check();
     if (pending) { await pending; continue; }
     // 此阶段只允许申请锁；锁助手回执返回后，调用方必须再次检查才能读写存档。
-    if (independent && resource.reserving) return;
+    if (copying && independent && resource.reserving) return;
     const processes = await gameProcesses.conflicts();
     const changed = check();
     if (changed) { await changed; continue; }
-    if (!independent || resource.lease?.worldLockHeld !== true) {
+    if (!copying || !independent || resource.lease?.worldLockHeld !== true) {
       const workers = (sessions?.workers || []).filter(w => w.session?.running);
       for (const process of processes) {
         if (!(await verifiedWorker(workers, process)))
-          throw blocked(independent ? "存在未托管游戏，且未持有来源数据库锁；请使用独立存档包或在游戏退出后导入" :
+          throw blocked(copying && independent ? "存在未托管游戏，且未持有来源数据库锁；请使用独立存档包或在游戏退出后导入" :
             "检测到未由当前工具箱隔离管理的游戏，请退出该游戏后再管理存档", process.pid);
       }
     }

@@ -6,6 +6,39 @@ const { exportProject, importProject } = require("../electron/domains/profiles/b
 
 const bones = () => [{ name: "body", pivot: [0, 0, 0], cubes: [{ origin: [-4, 0, -2], size: [8, 12, 4], uv: [0, 0] }] }];
 
+test("seam UVs, material and independent mesh weld groups survive face operations", () => {
+  const {editMeshFace,readBbMesh,appendMesh}=require("../shared/model-mesh.cjs");
+  const data = readBbMesh({vertices:{a:[0,0,0],b:[1,0,0],c:[1,1,0],d:[0,1,0]},faces:{
+    first:{vertices:["a","b","c","d"],uv:{a:[0,0],b:[1,0],c:[1,1],d:[0,1]}},
+    second:{vertices:["a","b","c"],uv:{a:[3,3],b:[1,0],c:[1,1]}},
+  }});
+  assert.equal(data.poly_mesh.positions.length,5);
+  assert.equal(data.dgn_mesh_welds[4],data.dgn_mesh_welds[0]);
+  assert.equal(new Set(appendMesh(data,data).dgn_mesh_welds).size,8);
+  const textured=setMeshFaceTexture([{name:"body",...data}],"body",0,"textures/t.png");
+  const changed=editMeshFace(textured,"body",0,"rotateUv");
+  assert.deepEqual(changed[0].poly_mesh.uvs[1],[1,0]);
+  assert.deepEqual(changed[0].poly_mesh.uvs[0],[1,0]);
+  const triangles=editMeshFace(changed,"body",0,"triangulate");
+  assert.deepEqual(triangles[0].poly_mesh.face_textures,["textures/t.png","textures/t.png",""]);
+  const reversed=editMeshFace(triangles,"body",1,"reverse");
+  assert.deepEqual(reversed[0].poly_mesh.polys[1],triangles[0].poly_mesh.polys[1].slice().reverse());
+  assert.throws(()=>editMeshFace(reversed,"body",1,"triangulate"),/四边/);
+});
+
+test("triangles rejoin without crossing material or UV seams",()=>{
+  const {editMeshFace}=require("../shared/model-mesh.cjs");
+  const source=convertCubeToMesh(bones(),"body",0);
+  const pair=editMeshFace(source,"body",0,"triangulate");
+  const joined=editMeshFace(pair,"body",0,"joinTriangles");
+  assert.deepEqual(joined[0].poly_mesh.polys,source[0].poly_mesh.polys);
+  const different=setMeshFaceTexture(pair,"body",1,"textures/different.png");
+  assert.throws(()=>editMeshFace(different,"body",0,"joinTriangles"),/唯一共边/);
+  const scaled=editMeshFace(joined,"body",0,"scaleUp");
+  const restored=editMeshFace(scaled,"body",0,"scaleDown");
+  assert.deepEqual(restored[0].poly_mesh.uvs,source[0].poly_mesh.uvs);
+});
+
 test("a cube becomes one welded mesh and the source stays unchanged", () => {
   const source = bones();
   const next = convertCubeToMesh(source, "body", 0);

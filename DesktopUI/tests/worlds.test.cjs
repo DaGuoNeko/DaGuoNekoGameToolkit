@@ -147,6 +147,99 @@ test("target-scoped mutation preserves active world while recycling/restoring/pu
   );
 });
 
+test("background recycle and launch share the target lock and recheck before moving", async t => {
+  const { id, worlds } = await setup(t);
+  const w = await worlds.create(id, { name: "queued" });
+  await fs.mkdir(worlds.location(w.id));
+  const events = [];
+  const { Sessions } = require("../electron/sessions.cjs");
+  let launch;
+  worlds.mutationGuard = async (ids, r) => {
+    assert.equal(r.operation, "recycle");
+    if (!r.inQueue) {
+      launch = Sessions.prototype.start.call({
+        worlds, enqueueStart: (_, fn) => fn(),
+        startPrepared: async () => { events.push("launch"); },
+      }, id, w.id);
+    } else {
+      events.push("recheck");
+      throw Object.assign(Error("occupied"), { code: "WORLD_BUSY" });
+    }
+  };
+  await assert.rejects(worlds.recycle(id, w.id, true, {parallel:true}), { code: "WORLD_BUSY" });
+  await launch;
+  assert.deepEqual(events, ["recheck", "launch"]);
+  assert.ok((await fs.stat(worlds.location(w.id))).isDirectory());
+});
+
+test("a locked move rechecks the target before retry and never moves an occupied save", { skip:process.platform!=="win32" }, async t=>{
+  const {id,worlds}=await setup(t);
+  const w=await worlds.create(id,{name:"locked"});
+  const dir=worlds.location(w.id);
+  await fs.mkdir(dir);
+  await fs.writeFile(path.join(dir,"level.dat"),"KEEP");
+  let attempts=0, blocked=false;
+  worlds.mutationGuard=async()=>{ if (blocked) throw Error("target occupied"); };
+  const rename=fs.rename;
+  const mock=t.mock.method(fs,"rename",async(from,to)=>{
+    if (from===dir && !attempts++) {
+      blocked=true;
+      throw Object.assign(Error("temporary sharing conflict"),{code:"EPERM"});
+    }
+    return rename(from,to);
+  });
+  try {
+    await assert.rejects(worlds.recycle(id,w.id,true),/target occupied/);
+    assert.equal(attempts,1);
+    assert.equal(await fs.readFile(path.join(dir,"level.dat"),"utf8"),"KEEP");
+    assert.equal((await worlds.read()).worlds[0].deletedAt,undefined);
+  } finally { mock.mock.restore(); }
+});
+
+test("purging a large save releases the registry while keeping its world locked",async t=>{
+  const {id,worlds}=await setup(t);
+  const a=await worlds.create(id,{name:"A"}),b=await worlds.create(id,{name:"B"});
+  await fs.mkdir(worlds.location(a.id));
+  await fs.writeFile(path.join(worlds.location(a.id),"level.dat"),"test");
+  await worlds.recycle(id,a.id,true);
+  const remove=fs.rm;
+  let mark,release;
+  const entered=new Promise(resolve=>{mark=resolve;});
+  const gate=new Promise(resolve=>{release=resolve;});
+  const mock=t.mock.method(fs,"rm",async (dir,options)=>{
+    if(dir===worlds.location(a.id,true)){mark();await gate;}
+    return remove(dir,options);
+  });
+  const first=worlds.purge([a.id],true);
+  await entered;
+  let timeout;
+  try {
+    await Promise.race([worlds.recycle(id,b.id,true),new Promise((_,reject)=>{
+      timeout=setTimeout(()=>reject(Error("unrelated save blocked")),4000);
+    })]);
+    const data=await worlds.read();
+    assert.equal(worlds.find(data,null,a.id).purging,true);
+    assert.ok(worlds.find(data,null,b.id).deletedAt);
+  } finally {clearTimeout(timeout); release(); await first; mock.mock.restore();}
+  assert.deepEqual((await worlds.read()).worlds.map(item=>item.id),[b.id]);
+});
+
+test("batch purge waits for every result and preserves the blocker", async t => {
+  const { id, worlds } = await setup(t);
+  const a = await worlds.create(id, {name:"one"}), b = await worlds.create(id, {name:"two"});
+  await worlds.recycle(id,a.id,true);
+  await worlds.recycle(id,b.id,true);
+  worlds.mutationGuard = async ids => {
+    if (ids.includes(a.id)) throw Object.assign(Error("busy"), {code:"WORLD_BUSY", blockingPid:123});
+  };
+  await assert.rejects(worlds.purgeParallel([a.id,b.id], true), error => {
+    assert.equal(error.blockingPid,123);
+    assert.deepEqual(error.results.map(x=>x.status), ["blocked","deleted"]);
+    return true;
+  });
+  assert.deepEqual((await worlds.read()).worlds.map(w=>w.id),[a.id]);
+});
+
 test("copy imports legacy data without moving it; reset-disable and metadata conflicts require explicit handling", async (t) => {
   const { store, id, worlds } = await setup(t);
   const legacy = path.join(worlds.worldsRoot, "legacy");

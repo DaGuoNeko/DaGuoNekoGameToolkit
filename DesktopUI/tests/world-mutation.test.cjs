@@ -71,6 +71,28 @@ test("world mutation retains shared/menu and unknown process protection", async 
   );
 });
 
+test("unrelated lifecycle paths allow recycle but cannot bypass unverified games", async () => {
+  const {sessions, inventory, processes} = fixture();
+  const r = { operation:"recycle", source:"C:/saves/B", target:"C:/saves/.trash/B" };
+  sessions.starting = true;
+  sessions.startingWorld = {worldId:"a", actualWorldPath:"C:/saves/A"};
+  await assertWorldMutation(sessions,inventory,["b"],r);
+  await assert.rejects(assertWorldMutation(sessions,inventory,["b"],{...r,source:"C:/saves/A/db"}), /重叠/);
+  sessions.starting = false;
+  sessions.stopping = true;
+  sessions.workers[0].stopping = true;
+  await assertWorldMutation(sessions,inventory,["b"],r);
+  processes.push({pid:900});
+  await assert.rejects(assertWorldMutation(sessions,inventory,["b"],{...r,lease:{worldLockHeld:true}}), {blockingPid:900});
+});
+
+test("removing a linked registration still protects any active shared physical target",async()=>{
+  const {sessions, inventory}=fixture();
+  const registration = {operation:"purge",registrationOnly:true,source:"C:/registry/b",target:"C:/registry/b",linkedPath:"C:/saves/world1"};
+  await assert.rejects(assertWorldMutation(sessions,inventory,["b"],registration), /重叠/);
+  await assertWorldMutation(sessions,inventory,["b"],{...registration,linkedPath:"C:/saves/other"});
+});
+
 test("world mutation rechecks lifecycle after asynchronous process inventory", async () => {
   const { sessions, inventory } = fixture();
   inventory.conflicts = async () => {

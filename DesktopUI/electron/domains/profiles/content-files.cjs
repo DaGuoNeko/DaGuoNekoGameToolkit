@@ -14,6 +14,8 @@ const { renameWithRetry } = require("../../file-rename.cjs");
 const { randomUUID } = require("node:crypto");
 const textureWrites = new Map();
 const controllerWrites = new Set();
+const documentWrites = new Set();
+const { atomicWrite } = require("../../services.cjs");
 
 function badName(name) {
   return typeof name !== "string" || !name.trim() || name.trim().length > 80 || name.includes("\n") || name.includes("\r");
@@ -72,6 +74,7 @@ async function readGeometry(modLibrary, file, worldRoot, studioRoot) {
   const list = Array.isArray(data["minecraft:geometry"]) ? data["minecraft:geometry"] : [];
   return {
     path: real,
+    revision: digest(text),
     geometries: list.map(geometry => ({
       identifier: geometry?.description?.identifier || "",
       textureWidth: geometry?.description?.texture_width || 64,
@@ -82,38 +85,67 @@ async function readGeometry(modLibrary, file, worldRoot, studioRoot) {
   };
 }
 
+// 模型和动画均按整个文件核对版本，避免同文件内另一个对象的更新被旧草稿覆盖。
+async function saveDocument(real, revision, edit) {
+  const key = real.toLowerCase();
+  if (documentWrites.has(key)) throw Error("文件正在保存，请稍后重试");
+  documentWrites.add(key);
+  const temporary = real + "." + randomUUID() + ".tmp";
+  try {
+    const source = await inspectSelection(real, "file");
+    const parent = await inspectSelection(path.dirname(real), "directory");
+    const before = await fs.readFile(real);
+    if (!revision || digest(before) !== revision) throw Error("文件已变化，请重新读取后再保存，未覆盖磁盘内容");
+    const raw = before.toString("utf8");
+    const text = raw.replace(/^\uFEFF/, "");
+    const errors = [];
+    const data = jsonc.parse(text, errors, { allowTrailingComma: true });
+    if (errors.length || !data || typeof data !== "object") throw Error("文件无法解析，未保存");
+    const next = raw.slice(0, raw.length - text.length) + await edit(text, data);
+    await fs.writeFile(temporary, next, { flag: "wx" });
+    await verifySelection(parent);
+    await verifySelection(source);
+    await atomicWrite(real + ".bak", before);
+    await verifySelection(parent);
+    await verifySelection(source);
+    if (digest(await fs.readFile(real)) !== revision) throw Error("保存期间文件已变化，未覆盖磁盘内容");
+    await renameWithRetry(temporary, real);
+    return { path: real, revision: digest(next) };
+  } finally {
+    documentWrites.delete(key);
+    await fs.rm(temporary, { force: true });
+  }
+}
+
 async function saveGeometry(modLibrary, args, worldRoot, studioRoot) {
   const real = await ownedFile(modLibrary, args.path, worldRoot, studioRoot);
   const identifier = typeof args.identifier === "string" ? args.identifier : "";
   if (!identifier || !Array.isArray(args.bones) || args.bones.length > 400) throw Error("模型数据无效");
-  const text = await fs.readFile(real, "utf8");
-  const errors = [];
-  const data = jsonc.parse(text.replace(/^\uFEFF/, ""), errors, { allowTrailingComma: true });
-  const list = Array.isArray(data?.["minecraft:geometry"]) ? data["minecraft:geometry"] : [];
-  const index = list.findIndex(geometry => geometry?.description?.identifier === identifier);
-  if (index < 0) throw Error("文件里没有这个模型");
-  const bound = assignedTextures(args.bones);
-  if (bound.length * (args.textureWidth ?? list[index].description?.texture_width) * (args.textureHeight ?? list[index].description?.texture_height) > 16 * 1024 * 1024) throw Error("面贴图总像素超过 1600 万限制");
-  for (const relative of bound) {
-    const value = await readTexture(modLibrary, path.join(path.dirname(real), relative), worldRoot, studioRoot);
-    const image = pngInfo(Buffer.from(value.dataUrl.slice(22), "base64"));
-    if (image.width !== (args.textureWidth ?? list[index].description?.texture_width) || image.height !== (args.textureHeight ?? list[index].description?.texture_height)) throw Error("面贴图尺寸必须与模型 UV 分辨率一致");
-  }
-  const options = { formattingOptions: formatting(text) };
-  let next = jsonc.applyEdits(text, jsonc.modify(text, ["minecraft:geometry", index, "bones"], publishBones(args.bones), options));
-  if (Number.isInteger(args.textureWidth)) next = jsonc.applyEdits(next, jsonc.modify(next, ["minecraft:geometry", index, "description", "texture_width"], args.textureWidth, options));
-  if (Number.isInteger(args.textureHeight)) next = jsonc.applyEdits(next, jsonc.modify(next, ["minecraft:geometry", index, "description", "texture_height"], args.textureHeight, options));
-  if (args.display !== undefined) {
-    const display = normalizeDisplay(args.display);
-    const parsed = jsonc.parse(next.replace(/^﻿/, ""));
-    const stored = parsed?.dgn_display && typeof parsed.dgn_display === "object" && !Array.isArray(parsed.dgn_display) ? { ...parsed.dgn_display } : {};
-    if (Object.keys(display).length) stored[identifier] = display;
-    else delete stored[identifier];
-    next = jsonc.applyEdits(next, jsonc.modify(next, ["dgn_display"], Object.keys(stored).length ? stored : undefined, options));
-  }
-  await fs.copyFile(real, real + ".bak");
-  await fs.writeFile(real, next);
-  return { path: real };
+  return saveDocument(real, args.revision, async (text, data) => {
+    const list = Array.isArray(data?.["minecraft:geometry"]) ? data["minecraft:geometry"] : [];
+    const index = list.findIndex(geometry => geometry?.description?.identifier === identifier);
+    if (index < 0) throw Error("文件里没有这个模型");
+    const bound = assignedTextures(args.bones);
+    if (bound.length * (args.textureWidth ?? list[index].description?.texture_width) * (args.textureHeight ?? list[index].description?.texture_height) > 16 * 1024 * 1024) throw Error("面贴图总像素超过 1600 万限制");
+    for (const relative of bound) {
+      const value = await readTexture(modLibrary, path.join(path.dirname(real), relative), worldRoot, studioRoot);
+      const image = pngInfo(Buffer.from(value.dataUrl.slice(22), "base64"));
+      if (image.width !== (args.textureWidth ?? list[index].description?.texture_width) || image.height !== (args.textureHeight ?? list[index].description?.texture_height)) throw Error("面贴图尺寸必须与模型 UV 分辨率一致");
+    }
+    const options = { formattingOptions: formatting(text) };
+    let next = jsonc.applyEdits(text, jsonc.modify(text, ["minecraft:geometry", index, "bones"], publishBones(args.bones), options));
+    if (Number.isInteger(args.textureWidth)) next = jsonc.applyEdits(next, jsonc.modify(next, ["minecraft:geometry", index, "description", "texture_width"], args.textureWidth, options));
+    if (Number.isInteger(args.textureHeight)) next = jsonc.applyEdits(next, jsonc.modify(next, ["minecraft:geometry", index, "description", "texture_height"], args.textureHeight, options));
+    if (args.display !== undefined) {
+      const display = normalizeDisplay(args.display);
+      const parsed = jsonc.parse(next.replace(/^﻿/, ""));
+      const stored = parsed?.dgn_display && typeof parsed.dgn_display === "object" && !Array.isArray(parsed.dgn_display) ? { ...parsed.dgn_display } : {};
+      if (Object.keys(display).length) stored[identifier] = display;
+      else delete stored[identifier];
+      next = jsonc.applyEdits(next, jsonc.modify(next, ["dgn_display"], Object.keys(stored).length ? stored : undefined, options));
+    }
+    return next;
+  });
 }
 
 async function renameAnimation(modLibrary, args, worldRoot, studioRoot) {
@@ -223,11 +255,13 @@ async function listModels(modLibrary, studioRoot) {
         const errors = [];
         const data = jsonc.parse(text.replace(/^﻿/, ""), errors, { allowTrailingComma: true });
         const list = Array.isArray(data?.["minecraft:geometry"]) ? data["minecraft:geometry"] : [];
+        const revision = digest(text);
         for (const geometry of list) {
           const bones = Array.isArray(geometry?.bones) ? geometry.bones : [];
           models.push({
             path: full,
             identifier: geometry?.description?.identifier || entry.name,
+            revision, geometryCount: list.length,
             sourceName,
             draft: sourceName === "草稿",
             bones: bones.length,
@@ -272,20 +306,20 @@ async function createModel(args, studioRoot) {
   return { path: file, identifier };
 }
 
-async function deleteModel(modLibrary, file, studioRoot) {
+async function preserveDeletion(real, before, expectedRevision) {
+  if (expectedRevision && digest(before) !== expectedRevision) throw Error("文件已变化，请刷新并重新确认删除");
+  const backup = real + ".deleted-" + randomUUID() + ".bak";
+  await fs.writeFile(backup, before, {flag:"wx"});
+  if (digest(await fs.readFile(real)) !== digest(before)) throw Error("文件已变化，已停止删除");
+  return backup;
+}
+async function deleteModel(modLibrary, file, studioRoot, revision) {
   const real = await ownedFile(modLibrary, file, null, studioRoot);
   if (!real.toLowerCase().endsWith(".geo.json")) throw Error("只能删除几何文件");
-  await fs.rm(real, { force: true });
-  await fs.rm(real + ".bak", { force: true });
-  if (studioRoot) {
-    const root = path.resolve(studioRoot).toLowerCase();
-    const dir = path.dirname(real);
-    if (dir.toLowerCase().startsWith(root + path.sep)) {
-      const left = await fs.readdir(dir);
-      if (!left.some(name => name.toLowerCase().endsWith(".geo.json"))) await fs.rm(dir, { recursive: true, force: true });
-    }
-  }
-  return { path: real };
+  const backup = await preserveDeletion(real, await fs.readFile(real), revision);
+  // 一个工程还可能包含用户贴图、原始工程和动画。删除几何绝不递归删除草稿。
+  await fs.unlink(real);
+  return { path: real, backup };
 }
 
 async function listTextures(modLibrary, file, worldRoot, studioRoot) {
@@ -477,7 +511,8 @@ async function listAnimations(modLibrary, modelPath, worldRoot, studioRoot) {
       const text = await fs.readFile(file, "utf8");
       const data = jsonc.parse(text.replace(/^\uFEFF/, ""));
       const map = data?.animations && typeof data.animations === "object" ? data.animations : {};
-      for (const id of Object.keys(map)) animations.push({ path: file, id, length: Number(map[id]?.animation_length) || 1, loop: map[id]?.loop !== false });
+      const ids = Object.keys(map), revision = digest(text);
+      for (const id of ids) animations.push({ path: file, id, revision, animationCount:ids.length, length: Number(map[id]?.animation_length) || 1, loop: map[id]?.loop !== false });
     } catch { /* 坏文件留在列表外。 */ }
   }
   return { animations };
@@ -489,22 +524,22 @@ async function readAnimation(modLibrary, file, id, worldRoot, studioRoot) {
   const text = await fs.readFile(real, "utf8");
   const data = jsonc.parse(text.replace(/^\uFEFF/, ""));
   const map = data?.animations && typeof data.animations === "object" ? data.animations : {};
-  const key = id && map[id] ? id : Object.keys(map)[0];
+  if (id && !Object.hasOwn(map, id)) throw Error("文件里没有这个动画，请重新选择");
+  const key = id || Object.keys(map)[0];
   if (!key) throw Error("文件里没有动画");
-  return { path: real, id: key, animation: map[key] };
+  return { path: real, id: key, animation: map[key], revision:digest(text), animationCount:Object.keys(map).length };
 }
 
 async function saveAnimation(modLibrary, args, worldRoot, studioRoot) {
   const real = await ownedFile(modLibrary, args.path, worldRoot, studioRoot);
   if (!real.toLowerCase().endsWith(".animation.json")) throw Error("只能保存动画文件");
   const id = typeof args.id === "string" ? args.id : "";
-  if (!id || !args.animation || typeof args.animation !== "object") throw Error("动画数据无效");
-  const text = await fs.readFile(real, "utf8");
-  const options = { formattingOptions: formatting(text) };
-  const next = jsonc.applyEdits(text, jsonc.modify(text, ["animations", id], args.animation, options));
-  await fs.copyFile(real, real + ".bak");
-  await fs.writeFile(real, next);
-  return { path: real };
+  if (!id || !args.animation || typeof args.animation !== "object" || Array.isArray(args.animation)) throw Error("动画数据无效");
+  return saveDocument(real, args.revision, (text, data) => {
+    if (!data.animations || !Object.hasOwn(data.animations, id)) throw Error("文件里没有这个动画，请重新选择");
+    const options = { formattingOptions: formatting(text) };
+    return jsonc.applyEdits(text, jsonc.modify(text, ["animations", id], args.animation, options));
+  });
 }
 
 async function createAnimation(modLibrary, args, worldRoot, studioRoot) {
@@ -533,16 +568,15 @@ async function deleteAnimation(modLibrary, args, worldRoot, studioRoot) {
   const data = jsonc.parse(text.replace(/^﻿/, ""));
   const map = data?.animations && typeof data.animations === "object" ? data.animations : {};
   if (!map[id]) throw Error("文件里没有这个动画");
+  const backup = await preserveDeletion(real, Buffer.from(text), args.revision);
   if (Object.keys(map).length === 1) {
-    await fs.rm(real, { force: true });
-    await fs.rm(real + ".bak", { force: true });
-    return { path: real };
+    await fs.unlink(real);
+  } else {
+    const options = { formattingOptions: formatting(text) };
+    const next = jsonc.applyEdits(text, jsonc.modify(text, ["animations", id], undefined, options));
+    await fs.writeFile(real, next);
   }
-  const options = { formattingOptions: formatting(text) };
-  const next = jsonc.applyEdits(text, jsonc.modify(text, ["animations", id], undefined, options));
-  await fs.copyFile(real, real + ".bak");
-  await fs.writeFile(real, next);
-  return { path: real };
+  return { path: real, backup };
 }
 
 async function duplicateAnimation(modLibrary, args, worldRoot, studioRoot) {

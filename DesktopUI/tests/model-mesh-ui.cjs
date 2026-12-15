@@ -51,6 +51,16 @@ const { artifactPath, artifactRoot } = require("./fixtures/artifacts.cjs");
     await page.getByText(/请选 3 或 4 个不同的顶点/).waitFor();
     await button("删除顶点").click();
     await page.waitForFunction(() => !document.body.textContent.includes("顶点 8"));
+    for (const label of ["翻转法线","旋转面 UV","镜像面 UV","上下翻转 UV","放大面 UV","缩小面 UV","三角化"]) {
+      await button(label).click();
+      if (label==="三角化") {
+        assert.equal(await button(label).isDisabled(),true);
+        await button("合并三角面").click();
+        assert.equal(await button(label).isDisabled(),false);
+        await button("撤销").click();
+      }
+      await button("撤销").click();
+    }
     await button("细分这一面").click();
     await page.getByText("已把这一面分成四块，共享边已切开，可一次撤销", { exact: true }).waitFor();
     await button("撤销").click();

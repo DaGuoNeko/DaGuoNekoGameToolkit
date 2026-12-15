@@ -957,7 +957,30 @@ async function prepareWorldPacksInRunDirectory(
   return result;
 }
 
+// 与启动器共用清单与外部包解析，预检不迁移、不挂载、不写回来源。
+async function launchAssetPacks(root, plan, external, present) {
+  const selected = new Map();
+  if (present) {
+    if (plan === undefined) plan = await inspectWorldPacks(root);
+    if (plan) {
+      const refs = validatePlan(plan), available = await scan(root);
+      for (const kind of kinds) for (const ref of refs[kind]) {
+        const own = available.get(ref.pack_id);
+        if (own) selected.set(path.resolve(own.dir).toLowerCase(), {
+          dir: own.dir, label: kind + "_packs/" + path.basename(own.dir),
+        });
+      }
+    }
+  }
+  for (const p of await externalPacks(external, root)) {
+    const key = path.resolve(p.dir).toLowerCase();
+    if (!selected.has(key)) selected.set(key, { dir: p.dir, label: "external/" + p.id });
+  }
+  return [...selected.values()];
+}
+
 module.exports = {
+  launchAssetPacks,
   packRevision,
   inspectWorldPacks,
   inspectWorldPackHealth,

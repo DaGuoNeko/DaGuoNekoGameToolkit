@@ -2,7 +2,7 @@ const { randomUUID } = require("node:crypto");
 const { normalizeDisplay } = require("../../../shared/model-display.cjs");
 const { assignedTextures } = require("../../../shared/model-materials.cjs");
 const { validateVertices } = require("../../../shared/model-vertex-edit.cjs");
-const { bbMesh, readBbMesh } = require("../../../shared/model-mesh.cjs");
+const { bbMesh, readBbMesh, appendMesh } = require("../../../shared/model-mesh.cjs");
 const { soundFrames: readSoundFrames, soundName, soundLevel } = require("../../../shared/animation-sounds.cjs");
 const { particleFrames: readParticleFrames, particleName, particleScript, particleBind } = require("../../../shared/animation-particles.cjs");
 const { instructionFrames: readInstructionFrames, instructionText } = require("../../../shared/animation-timeline.cjs");
@@ -73,9 +73,12 @@ function animationVec(value, channel, flipAxes) {
 function frameTime(value) {
   const time = Number(value);
   if (!Number.isFinite(time) || time < 0 || time > 10000) fail("关键帧时间无效");
-  // 工作台目前以 0.05 秒为编辑步长，拒绝静默舍入源工程的时间。
-  if (Math.abs(time * 20 - Math.round(time * 20)) > 1e-6) fail("关键帧时间不是 0.05 秒的倍数");
   return time;
+}
+// 时间轴拖动仍按 0.05 秒吸附。普通导入帧不吸附，避免相邻采样被覆盖。
+function frameKey(value) {
+  const time = frameTime(value);
+  return Number(time.toFixed(2)) === time ? time.toFixed(2) : String(time);
 }
 function copyBezier(animation, names) {
   if (animation?.dgn_bezier == null) return undefined;
@@ -138,6 +141,14 @@ function validateBones(bones) {
       if (seen.size > 64) fail("骨骼层级超过 64 层");
     }
   }
+}
+
+function copyAnimationWeight(source, entry) {
+  const value = source.blend_weight;
+  if (value === undefined || value === "") return;
+  if (typeof value === "string" ? !value.trim() || value.length > 4096 : !Number.isFinite(value) || value<0 || value>1)
+    fail("动画混合权重无效");
+  entry.blend_weight = value;
 }
 
 function exportProject({ identifier, bones, textureWidth, textureHeight, texture, textures: suppliedTextures, animations = {}, display = {}, controllers = {} }) {
@@ -227,9 +238,10 @@ function exportProject({ identifier, bones, textureWidth, textureHeight, texture
   if (!object(animations) || Object.keys(animations).length > 100) fail("动画数量无效");
   for (const [name, animation] of Object.entries(animations)) {
     text(name, "动画名称");
-    unsupported(animation, ["anim_time_update", "blend_weight", "start_delay", "loop_delay"]);
+    unsupported(animation, ["anim_time_update", "start_delay", "loop_delay"]);
     if (![true, false, "hold_on_last_frame", undefined].includes(animation.loop)) fail("动画循环表达式尚不支持");
     const entry = { uuid: randomUUID(), name, loop: animation.loop === true ? "loop" : animation.loop === "hold_on_last_frame" ? "hold" : "once", length: frameTime(animation.animation_length ?? 1), override: !!animation.override_previous_animation, animators: {} };
+    copyAnimationWeight(animation, entry);
     const bezier = copyBezier(animation, ids);
     if (bezier) entry.dgn_bezier = bezier;
     const sounds = soundFrames(animation.sound_effects);
@@ -347,12 +359,13 @@ function importProject(model) {
     groups.set(id, group);
   }
   const bones = [], boneIds = new Map(), used = new Set();
-  function cubeOf(element) {
+  function cubeOf(element, parentName) {
     if (element.export === false || element.visibility === false) fail("暂不支持隐藏或禁用导出的元素");
     unsupported(element, ["rescale", "stretch"]);
     const from = vec(element.from), to = vec(element.to), size = to.map((n, i) => n - from[i]);
     if (size.some(n => n < 0)) fail("暂不支持负尺寸立方体");
     const cube = { origin: [-to[0] || 0, from[1], from[2]], size, pivot: flip(element.origin || [0, 0, 0], [0]), rotation: flip(element.rotation || [0, 0, 0], [0, 1]), inflate: element.inflate ?? 0 };
+    if (typeof element.name === "string" && element.name.trim() && element.name !== parentName) cube.name = element.name;
     if (element.dgn_vertices !== undefined) cube.dgn_vertices = validateVertices(element.dgn_vertices);
     if (!Number.isFinite(cube.inflate)) fail("膨胀数值无效");
     if (element.box_uv ?? model.meta.box_uv) {
@@ -405,16 +418,15 @@ function importProject(model) {
           if (!parent) fail("网格必须属于骨骼");
           const element = meshElements.get(id);
           if (element.export === false || element.visibility === false) fail("暂不支持隐藏或禁用导出的元素");
-          if (parent.poly_mesh) fail("每根骨骼只能有一个网格");
+          // 多个网格按骨骼合并，面级贴图、UV 接缝和焊接组独立保留。
           let read;
           try { read = readBbMesh(element, element.origin ? flip(element.origin, [0]) : (parent.pivot || [0, 0, 0]), multi ? face => face.texture === false || face.texture == null ? "" : importedTextures[textureIndex(face.texture)].key : null); }
           catch (error) { fail(error.message); }
-          parent.poly_mesh = read.poly_mesh;
-          parent.dgn_mesh_welds = read.dgn_mesh_welds;
+          Object.assign(parent, appendMesh(parent, read));
         } else {
           const element = elements.get(id);
           if (!element || !parent) fail("元素必须属于骨骼，或大纲引用无效");
-          parent.cubes.push(cubeOf(element));
+          parent.cubes.push(cubeOf(element, parent.name));
         }
       } else {
         if (elements.has(id) || locatorElements.has(id)) fail("骨骼与元素 UUID 冲突");
@@ -441,9 +453,10 @@ function importProject(model) {
   for (const animation of list(model.animations || [], 100, "动画")) {
     const name = text(animation.name, "动画名称");
     if (Object.hasOwn(animations, name)) fail("动画名称重复");
-    unsupported(animation, ["anim_time_update", "blend_weight", "start_delay", "loop_delay"]);
+    unsupported(animation, ["anim_time_update", "start_delay", "loop_delay"]);
     if (!["loop", "once", "hold", undefined].includes(animation.loop)) fail("动画循环类型无效");
     const entry = { loop: animation.loop === "loop" ? true : animation.loop === "hold" ? "hold_on_last_frame" : false, animation_length: frameTime(animation.length ?? 1), override_previous_animation: !!animation.override, bones: {} };
+    copyAnimationWeight(animation, entry);
     const bezier = copyBezier(animation, new Set(boneIds.values()));
     if (bezier) entry.dgn_bezier = bezier;
     let count = 0;
@@ -459,7 +472,7 @@ function importProject(model) {
             if (points[0].locator != null && points[0].locator !== "") stored.locator = particleName(points[0].locator, "定位器名称");
             if (points[0].script != null && points[0].script !== "") stored.pre_effect_script = particleScript(points[0].script);
             if (points[0].bind_to_actor != null) { const bound = particleBind(points[0].bind_to_actor); if (bound) stored.bind_to_actor = true; }
-            const key = frameTime(frame.time).toFixed(2);
+            const key = frameKey(frame.time);
             entry.particle_effects = entry.particle_effects || {};
             if (Object.hasOwn(entry.particle_effects, key)) fail("粒子时间重复");
             entry.particle_effects[key] = stored;
@@ -468,7 +481,7 @@ function importProject(model) {
           if (frame.channel === "timeline") {
             const points = list(frame.data_points, 1, "指令");
             if (points.length !== 1 || !object(points[0]) || Object.keys(points[0]).some(key => key !== "script")) fail("指令含暂不支持的附加字段，已停止转换");
-            const key = frameTime(frame.time).toFixed(2);
+            const key = frameKey(frame.time);
             entry.timeline = entry.timeline || {};
             if (Object.hasOwn(entry.timeline, key)) fail("指令时间重复");
             entry.timeline[key] = instructionText(points[0].script);
@@ -485,7 +498,7 @@ function importProject(model) {
             return stored;
           });
           if (!sounds.length) fail("声音事件为空");
-          const key = frameTime(frame.time).toFixed(2);
+          const key = frameKey(frame.time);
           entry.sound_effects = entry.sound_effects || {};
           if (Object.hasOwn(entry.sound_effects, key)) fail("声音时间重复");
           entry.sound_effects[key] = sounds.length > 1 ? sounds : sounds[0];
@@ -523,7 +536,7 @@ function importProject(model) {
         if (!["linear", "catmullrom", "step"].includes(mode)) fail("暂不支持 " + mode + " 插值");
         const points = list(frame.data_points, 2, "关键帧数据").map(point => animationVec([point.x, point.y, point.z], frame.channel, model.meta.format_version === "5.0"));
         if (!points.length) fail("关键帧数据为空");
-        const key = frameTime(frame.time).toFixed(2);
+        const key = frameKey(frame.time);
         const track = tracks[frame.channel] ||= {};
         if (Object.hasOwn(track, key)) fail("关键帧时间重复");
         track[key] = { points, mode };

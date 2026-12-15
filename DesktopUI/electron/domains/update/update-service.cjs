@@ -285,7 +285,11 @@ class UpdateService extends EventEmitter {
     try {
       manifest = await this.requestJson(feedUrl);
     } catch (error) {
-      if (error.status !== 404) throw error;
+      const official = "https://github.com/" + this.config.repository + "/releases/latest/download/latest.json";
+      const offline = error.name === "TimeoutError" ||
+        /^net::ERR_(CONNECTION_RESET|CONNECTION_CLOSED|CONNECTION_TIMED_OUT|TIMED_OUT|NETWORK_CHANGED)$/.test(error.message);
+      // 仅对官方清单的临时网络故障使用同仓库发布接口，格式或校验异常仍直接报错。
+      if (error.status !== 404 && !(feedUrl === official && offline)) throw error;
       manifest = { release: await this.requestJson(`${API}/repos/${this.config.repository}/releases/latest`) };
     }
     const release = manifest.release || (manifest.tag_name ? manifest : null);

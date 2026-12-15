@@ -484,6 +484,7 @@ export function WorldHome({
               <div className="world-card-content">
                 <h3><button className="world-name-button" disabled={w.copying || w.deleted} onClick={() => { setInitialTab("overview"); setFocusId(w.id); }}>{w.name}</button></h3>
                 {origin && <p>来自 MCStudio · {origin.projectName}</p>}
+                {w.testCopy && <p>测试副本 · 可用于高度探针</p>}
                 <p>启动配置：{config?.name || "请重新选择配置"}</p>
                 {launchLabel && <p className="muted">{launchLabel}</p>}
                 {!config && !w.deleted && (

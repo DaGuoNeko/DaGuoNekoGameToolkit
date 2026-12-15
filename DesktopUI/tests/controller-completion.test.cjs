@@ -56,6 +56,15 @@ test("duration is explicit or inferred from final bone/effect key; no arbitrary 
   for (const length of [-1, "1", NaN, Infinity, 10001, null]) assert.throws(() => controllerClip({ animation_length: length, bones: {} }), /时长/);
   assert.throws(() => controllerClip({ bones: {}, particle_effects: { invalid: {} } }), /效果时间/);
 });
+test("effect cues retain fractional times, loop context and never return commands", () => {
+  const {cueWindow,controllerClip}=require("../src/features/mods/model-controller-blend.cjs");
+  const clip=controllerClip({loop:true,animation_length:1,bones:{},timeline:{"0.1":"/say test"},
+    particle_effects:{"0.033333":{effect:"spark"}},sound_effects:{"0.3":[{effect:"a"},{effect:"b"}]}});
+  const events=cueWindow(clip,1.15);
+  assert.deepEqual(events.map(row=>row.upcoming),[false,false,true,true]);
+  assert.deepEqual(events.map(row=>row.label),["spark","指令","a","b"]);
+});
+
 test("completion expressions survive editing and internal project roundtrip unchanged", () => {
   let doc = addState(createController(null, "finish"), id, "next");
   doc = setStateAnimations(doc, id, "default", ["animation.short"]);

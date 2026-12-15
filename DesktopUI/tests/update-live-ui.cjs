@@ -15,14 +15,8 @@ const { testResultsRoot } = require("./fixtures/artifacts.cjs");
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "dgn-update-live-"));
   let app;
   try {
+    // 使用空的独立浏览器目录，避免将日常客户端的本机状态带入测试。
     await fs.mkdir(path.join(root, "Electron"));
-    await fs.copyFile(
-      path.join(
-        process.env.LOCALAPPDATA,
-        "DaGuoNeko_GameToolkit/Electron/Local State",
-      ),
-      path.join(root, "Electron/Local State"),
-    );
     app = await electron.launch({
       executablePath,
       args: [],

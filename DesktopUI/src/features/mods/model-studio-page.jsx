@@ -19,7 +19,7 @@ import { updateNativeBezier } from "../../../shared/animation-bezier-edit.cjs";
 import { MultiCubeProperties, PropertyInput } from "./model-multi-properties.jsx";
 import { assignFaceTexture, faceNames } from "../../../shared/model-materials.cjs";
 import { cubeVertices, setCubeVertices, moveCubeGeometry, resizeCubeGeometry, setVertexComponent, transformVertices, defaultVertices, faceCorners, mirrorVertices, extrudeCubeFace, pushFace, insetFace, splitCube } from "../../../shared/model-vertex-edit.cjs";
-import { convertCubeToMesh, createMesh, addMeshVertex, addMeshFace, removeMeshFace, removeMeshVertex, subdivideMeshFace, setMeshFaceTexture, moveMeshVertex, setMeshVertex, removeMesh, weldPoint } from "../../../shared/model-mesh.cjs";
+import { editMeshFace, convertCubeToMesh, createMesh, addMeshVertex, addMeshFace, removeMeshFace, removeMeshVertex, subdivideMeshFace, setMeshFaceTexture, moveMeshVertex, setMeshVertex, removeMesh, weldPoint } from "../../../shared/model-mesh.cjs";
 import { MultiBoneProperties } from "./model-multi-bone.jsx";
 import { changeBoneProperty } from "../../../shared/model-bone-properties.cjs";
 import { boneSelection, duplicateBones, deleteBones, reparentBones } from "../../../shared/model-bone-operations.cjs";
@@ -114,6 +114,7 @@ export function ModelStudioPage({ request, onBack, onLeave }) {
   useEffect(() => { if (controllerPreview) setPlaying(false); }, [!!controllerPreview]);
   animationContext.current = JSON.stringify([animPath, animId, animStamp, opened?.worldId]);
   const [confirmAnim, setConfirmAnim] = useState("");
+  const animationFile = useRef(null);
   const [animName, setAnimName] = useState("");
   const [animChannel, setAnimChannel] = useState("rotation");
   const [curveAxis, setCurveAxis] = useState(0);
@@ -217,7 +218,7 @@ export function ModelStudioPage({ request, onBack, onLeave }) {
       const geometries = value.geometries || [];
       const stamped = geometries.map(item => ({ ...item, bones: ensureCubeIds(item.bones || []), display: item.display || {} }));
       const current = geometries.find(item => item.identifier === opened.identifier) || geometries[0];
-      setDoc({ path: value.path, geometries: stamped });
+      setDoc({ path: value.path, revision: value.revision, geometries: stamped });
       setIdentifier(current?.identifier || "");
       setMarks([]); setBoneMarks([]);
       setPicked(null);
@@ -330,7 +331,11 @@ export function ModelStudioPage({ request, onBack, onLeave }) {
     try {
       const animation = change(animDoc);
       if (animation === animDoc) return { ok: true };
-      await call("content.save-animation", { path: animPath, id: animId, worldId: opened?.worldId, animation });
+      const saved = await call("content.save-animation", { path: animPath, id: animId, revision: animationFile.current.revision, worldId: opened?.worldId, animation });
+      if (animationContext.current === context) {
+        animationFile.current = {...animationFile.current, revision:saved.revision};
+        setConfirmAnim("");
+      }
       if (animationContext.current !== context) return { error: "动画已切换，请重新打开曲线工具" };
       if (historyIndex === undefined) commitAnim(animation);
       else {
@@ -375,7 +380,7 @@ export function ModelStudioPage({ request, onBack, onLeave }) {
   const currentKeyTimes = keyTimes(animDoc, bone?.name, animChannel);
   const scopedKeys = keySelection?.context === animationContext.current;
   const selectedKeys = scopedKeys ? keySelection.items : [];
-  const operationKeys = scopedKeys ? selectedKeys : currentKeyTimes.filter(time => Math.abs(time - animTime) < 0.001).map(time => ({ bone: bone.name, channel: animChannel, time }));
+  const operationKeys = scopedKeys ? selectedKeys : currentKeyTimes.filter(time => time === animTime).map(time => ({ bone: bone.name, channel: animChannel, time }));
   const selectionTracks = new Set(selectedKeys.map(item => JSON.stringify([item.bone, item.channel]))).size;
   const firstSelectedTime = operationKeys.length ? Math.min(...operationKeys.map(item => item.time)) : 0;
   useEffect(() => {
@@ -415,11 +420,14 @@ export function ModelStudioPage({ request, onBack, onLeave }) {
     let live = true;
     const context = animationContext.current;
     loadedAnimation.current = "";
+    animationFile.current = null;
+    setConfirmAnim("");
     setAnimDoc(null);
     setKeySelection(null);
     setPlaying(false); setAnimTime(0);
     call("content.read-animation", { path: animPath, id: animId, worldId: opened?.worldId }).then(value => {
       if (!live) return;
+      animationFile.current = {revision:value.revision, count:value.animationCount};
       setAnimId(value.id);
       setAnimDoc(value.animation);
       loadedAnimation.current = context;
@@ -448,10 +456,10 @@ export function ModelStudioPage({ request, onBack, onLeave }) {
     return () => cancelAnimationFrame(frame);
   }, [playing, animDoc]);
   useEffect(() => {
-    const sampled = sampleTrack(channelKeys, previewTime);
+    const sampled = sampleTrack(channelKeys, playing ? previewTime : animTime);
     if (sampled) setAnimVec(sampled.map(item => Math.round(item * 1000) / 1000));
     else setAnimVec(animChannel === "scale" ? [1, 1, 1] : [0, 0, 0]);
-  }, [channelKeys, animChannel, previewTime]);
+  }, [channelKeys, animChannel, animTime, playing, previewTime]);
   const onTransform = (kind, delta, phase) => {
     if (!geometry) return;
     const step = !snap ? 0 : kind === "rotate" ? 15 : 1;
@@ -856,7 +864,9 @@ export function ModelStudioPage({ request, onBack, onLeave }) {
     if (!geometry) return;
     setSaving(true); setNotice(""); setError("");
     try {
-      await call("content.save-geometry", { path: doc.path, worldId: opened?.worldId, identifier, bones: geometry.bones, textureWidth: geometry.textureWidth, textureHeight: geometry.textureHeight, display: geometry.display || {} });
+      const saved = await call("content.save-geometry", { path: doc.path, revision: doc.revision, worldId: opened?.worldId, identifier, bones: geometry.bones, textureWidth: geometry.textureWidth, textureHeight: geometry.textureHeight, display: geometry.display || {} });
+      setDoc(current => current?.path === doc.path && current.revision === doc.revision
+        ? { ...current, revision: saved.revision } : current);
       setNotice("已写回模型文件，原文件保存在同名 .bak");
     } catch (reason) { setError(reason.message); }
     finally { setSaving(false); }
@@ -874,9 +884,14 @@ export function ModelStudioPage({ request, onBack, onLeave }) {
   const deleteAnim = async () => {
     if (!animPath || !animId) return;
     const key = animPath + "|" + animId;
-    if (confirmAnim !== key) { setConfirmAnim(key); return; }
+    if (!animationFile.current?.revision) return;
+    if (confirmAnim !== key) {
+      setConfirmAnim(key);
+      setNotice(animationFile.current.count === 1 ? "这是最后一条动画。确认后将备份并删除整个动画文件。" : "仅删除当前动画，保留文件内的其他动画及独立备份。");
+      return;
+    }
     try {
-      await call("content.delete-animation", { path: animPath, id: animId, worldId: opened?.worldId });
+      await call("content.delete-animation", { path: animPath, id: animId, worldId: opened?.worldId, revision:animationFile.current.revision });
       setConfirmAnim("");
       setAnimPath("");
       setAnimId("");
@@ -998,7 +1013,7 @@ export function ModelStudioPage({ request, onBack, onLeave }) {
     if (!bone || !operationKeys.length) return;
     const delta = Number(keyShift);
     if (!Number.isFinite(delta) || keyShift === "") { setError("请输入移动秒数"); return; }
-    moveKey({ bone: bone.name, channel: animChannel, selection: operationKeys, delta: Math.round(delta * 20) / 20 });
+    moveKey({ bone: bone.name, channel: animChannel, selection: operationKeys, delta });
   };
   const saveMode = mode => {
     if (!bone || expressionChannel) return;
@@ -1013,7 +1028,7 @@ export function ModelStudioPage({ request, onBack, onLeave }) {
   };
   const pasteKey = () => {
     if (!copied || !bone) return;
-    const at = Math.round(animTime * 20) / 20;
+    const at = animTime;
     setPlaying(false);
     let pasted;
     const count = copied.tracks.reduce((sum, track) => sum + track.frames.length, 0);
@@ -1070,7 +1085,7 @@ export function ModelStudioPage({ request, onBack, onLeave }) {
     if (confirmPath !== item.path) { setConfirmPath(item.path); return; }
     setError("");
     try {
-      await call("content.delete-model", { path: item.path });
+      await call("content.delete-model", { path: item.path, revision:item.revision });
       setConfirmPath("");
       await reloadLibrary();
     } catch (reason) { setError(reason.message); }
@@ -1092,7 +1107,6 @@ export function ModelStudioPage({ request, onBack, onLeave }) {
     catch (reason) { return { rows: [], error: reason.message }; }
   }, [animDoc]);
   const instructionAt = instructionState.rows.find(item => Math.abs(item.time - animTime) < 0.001);
-  const keyAt = Math.max(0, Math.round(Number(animTime) * 20) / 20);
   const boneRows = boneTree(geometry?.bones || []).map(({ bone: item, depth }) => ({
     name: item.name,
     depth,
@@ -1118,7 +1132,7 @@ export function ModelStudioPage({ request, onBack, onLeave }) {
     if (folded.includes(item.bone.name)) foldDepth = item.depth;
   }
   const visibleOutline = outlinerFilter.trim() ? outline.filter(({ bone: item }) => item.name.toLowerCase().includes(outlinerFilter.trim().toLowerCase()) || (item.cubes || []).some(cube => cube.name?.toLowerCase().includes(outlinerFilter.trim().toLowerCase())) || (item.poly_mesh && "网格".includes(outlinerFilter.trim().toLowerCase()))) : outline;
-  const hasKey = boneRows.find(row => row.name === bone?.name)?.channels.find(row => row.channel === animChannel)?.times.some(time => Math.abs(time - keyAt) < 0.001);
+  const hasKey = currentKeyTimes.includes(animTime);
   if (!opened?.path) return <div className="model-library">
     <div className="model-studio-bar"><div className="model-studio-title"><h1>模型制作</h1><p>新建的模型保存在工具箱里，不用选模组。模组里已经有的几何，打开后才会改那个文件。</p></div></div>
     <div className="model-library-bar">
@@ -1132,6 +1146,7 @@ export function ModelStudioPage({ request, onBack, onLeave }) {
     <p className="model-texture-note">可导入 Bedrock 立方体工程（4.10 / 5.0，单张内嵌 PNG）。导入后新建草稿并保留原工程。</p>
     <div className="model-library-grid">{visible.map(item => <div className="model-library-card" key={item.path + item.identifier}>
       <button type="button" className="model-library-open" onClick={() => setOpened({ path: item.path, identifier: item.identifier, label: item.identifier })}><strong>{item.identifier}</strong><small>{item.draft ? "工具箱" : item.sourceName} · {item.bones} 根骨骼 · {item.cubes} 个立方体</small><em>{item.draft ? "保存在工具箱" : item.path}</em></button>
+      {confirmPath === item.path && <small>将备份并移除整个文件中的 {item.geometryCount} 个模型，保留贴图、动画与原工程。</small>}
       <Button danger onClick={() => removeModel(item)}>{confirmPath === item.path ? "确认删除" : "删除"}</Button>
     </div>)}</div>
     {!library.length && !error && <p className="model-empty">正在查找几何文件，或这些模组里还没有 .geo.json。</p>}
@@ -1194,7 +1209,7 @@ export function ModelStudioPage({ request, onBack, onLeave }) {
       </aside>}
       {desk === "animate" && <aside className="model-panel model-anims"><div className="model-panel-head"><h2>动画</h2><div className="model-tools"><Button onClick={createAnim}>新建动画</Button><Button disabled={!animId} onClick={duplicateAnim}>复制动画</Button><Button disabled={!animId} onClick={deleteAnim}>{confirmAnim === animPath + "|" + animId ? "确认删除" : "删除"}</Button></div></div>{animId && <label className="model-vec"><span>名称</span><input aria-label="动画名称" value={animName} onChange={event => setAnimName(event.target.value)} onBlur={() => renameAnim()} onKeyDown={event => { if (event.key === "Enter") event.currentTarget.blur(); }} /></label>}<div className="model-anim-list">{anims.map(item => <button type="button" key={item.path + item.id} className={item.path === animPath && item.id === animId ? "active" : ""} onClick={() => { setControllerPreview(null); setAnimPath(item.path); setAnimId(item.id); setAnimStamp(value => value + 1); }}>{item.id}</button>)}{!anims.length && <p className="model-texture-note">这个模型旁边还没有动画。</p>}</div><ModelControllerEditor key={doc.path + "|" + (opened?.worldId || "") + "|" + identifier} modelPath={doc.path} worldId={opened?.worldId} animations={anims} playbackKey={animationContext.current + "|" + playing} onFrame={setControllerPreview} /></aside>}
       {preview && viewsReady && <ModelViewport vertexGesture={vertexGesture} viewSession={viewSession} onViewSession={saveViews} model={preview} frameKey={(doc?.path || "") + ":" + identifier} selectedKey={selectedKey} boneName={picked?.bone || ""} uvFace={uvFace} displayPose={desk === "display" ? slotPose : null} textureUrl={textureUrl} materialUrls={materialUrls} tool={tool} desk={desk} clip={desk === "animate" && controllerPreview ? controllerPreview.clip : animClip} time={desk === "animate" && controllerPreview ? controllerPreview.time : animTime} onPick={(name, index, face, toggle) => tool === "vertex" && faceCorners[face] ? chooseFaceVertices(name, index, face, toggle) : chooseCube(name, index, toggle, face)} onMarquee={marqueeSelect} selectedKeys={(geometry.bones || []).flatMap(item => (item.cubes || []).flatMap((cube, index) => (marks.includes(cube.dgnId) || boneMarks.includes(item.name)) ? [item.name + ":" + index] : []))} vertexPoints={pointSession ? (chosenPoint ? pointSession.targets : pointSession.context?.sources) || [] : vertexMarkers} vertexSource={pointSession ? chosenPoint?.point.toArray() : vertexCenter} onVertexPick={chooseVertex} snapPoint={vertexTarget?.point} locatorKey={picked?.locator ? picked.bone + ":" + picked.locator : ""} onPickLocator={(name, locatorId) => { setUvFace(""); setMarks([]); setBoneMarks([]); setPicked({ bone: name, cube: null, locator: locatorId }); setBoneName(name); setLocatorName(locatorId); }} onPickMesh={name => { setUvFace(""); setMarks([]); setBoneMarks([]); setPicked({ bone: name, cube: null, mesh: true }); setBoneName(name); }} onTransform={onTransform} onPaint={desk === "paint" && solid ? (point, phase) => paintActions.current.paint?.(point, phase) : undefined} />}
-      {desk === "animate" && <aside className="model-panel model-anim-props"><h2>骨骼</h2><div className="model-bone-list">{boneTree(geometry.bones || []).map(({ bone: item, depth }) => <button type="button" key={item.name} className={picked?.bone === item.name ? "active" : ""} style={{ paddingLeft: 8 + depth * 14 }} onClick={() => { setMarks([]); setBoneMarks([]); setPicked({ bone: item.name, cube: null }); setBoneName(item.name); }}>{item.name}</button>)}</div><div className="model-transform" role="toolbar" aria-label="动画通道"><button type="button" aria-pressed={animChannel === "rotation"} onClick={() => setAnimChannel("rotation")}>旋转</button><button type="button" aria-pressed={animChannel === "position"} onClick={() => setAnimChannel("position")}>位移</button><button type="button" aria-pressed={animChannel === "scale"} onClick={() => setAnimChannel("scale")}>缩放</button></div><Vec3 label={animChannel === "scale" ? "缩放" : animChannel === "position" ? "位移" : "旋转"} value={animVec} onChange={setAnimVec} disabled={expressionChannel} /><Button disabled={!bone || !animDoc || expressionChannel || animBusy} onClick={keyChannel}>{animChannel === "position" ? "记下位移" : animChannel === "scale" ? "记下缩放" : "记下旋转"}</Button>{!expressionChannel && <><div className="model-transform" role="toolbar" aria-label="插值"><button type="button" aria-pressed={keyMode(animDoc, bone?.name, animChannel, animTime) === "linear"} disabled={!hasKey || expressionChannel || animBusy} onClick={() => saveMode("linear")}>线性</button><button type="button" aria-pressed={keyMode(animDoc, bone?.name, animChannel, animTime) === "catmullrom"} disabled={!hasKey || expressionChannel || animBusy} onClick={() => saveMode("catmullrom")}>平滑</button><button type="button" aria-pressed={keyMode(animDoc, bone?.name, animChannel, animTime) === "step"} disabled={!hasKey || expressionChannel || animBusy} onClick={() => saveMode("step")}>阶跃</button></div><label className="model-vec"><span>帧</span><input aria-label="帧时间" type="number" min="0" step="0.05" disabled={!operationKeys.length || animBusy} value={operationKeys.length ? firstSelectedTime.toFixed(2) : ""} onChange={event => retimeKey(event.target.value)} /></label><Button onClick={() => setTimelineView("curve")}>编辑曲线</Button></>}{expressionChannel && <section className="model-molang" aria-label="Molang 通道"><h3>Molang 预览</h3><p>上方数值随时间计算。表达式通道不接受数值覆盖，请在源文件中编辑。</p><pre>{JSON.stringify(channelSource, null, 2)}</pre></section>}<p className="model-texture-note">{bone ? "数值是相对静止姿势的变化，记在当前时间。" : "先选中一根骨骼。"}</p><div className="model-transform" role="toolbar" aria-label="效果"><button type="button" aria-pressed={effectTab === "sound"} onClick={() => setEffectTab("sound")}>声音</button><button type="button" aria-pressed={effectTab === "particle"} onClick={() => setEffectTab("particle")}>粒子</button><button type="button" aria-pressed={effectTab === "instruction"} onClick={() => setEffectTab("instruction")}>指令</button></div>{effectTab === "sound" && <SoundEditor key={animationContext.current + "|" + animTime + "|" + JSON.stringify(soundAt)} time={animTime} row={soundAt} error={soundState.error} disabled={!animDoc || animBusy || playing} onSave={saveAnimChange} />}{effectTab === "particle" && <ParticleEditor key={animationContext.current + "|" + animTime + "|" + (particleAt ? particleAt.key : "")} time={animTime} row={particleAt} error={particleState.error} disabled={!animDoc || animBusy || playing} onSave={saveAnimChange} />}{effectTab === "instruction" && <InstructionEditor key={animationContext.current + "|" + animTime + "|" + (instructionAt ? instructionAt.key : "")} time={animTime} row={instructionAt} error={instructionState.error} disabled={!animDoc || animBusy || playing} onSave={saveAnimChange} />}</aside>}
+      {desk === "animate" && <aside className="model-panel model-anim-props"><h2>骨骼</h2><div className="model-bone-list">{boneTree(geometry.bones || []).map(({ bone: item, depth }) => <button type="button" key={item.name} className={picked?.bone === item.name ? "active" : ""} style={{ paddingLeft: 8 + depth * 14 }} onClick={() => { setMarks([]); setBoneMarks([]); setPicked({ bone: item.name, cube: null }); setBoneName(item.name); }}>{item.name}</button>)}</div><div className="model-transform" role="toolbar" aria-label="动画通道"><button type="button" aria-pressed={animChannel === "rotation"} onClick={() => setAnimChannel("rotation")}>旋转</button><button type="button" aria-pressed={animChannel === "position"} onClick={() => setAnimChannel("position")}>位移</button><button type="button" aria-pressed={animChannel === "scale"} onClick={() => setAnimChannel("scale")}>缩放</button></div><Vec3 label={animChannel === "scale" ? "缩放" : animChannel === "position" ? "位移" : "旋转"} value={animVec} onChange={setAnimVec} disabled={expressionChannel} /><Button disabled={!bone || !animDoc || expressionChannel || animBusy} onClick={keyChannel}>{animChannel === "position" ? "记下位移" : animChannel === "scale" ? "记下缩放" : "记下旋转"}</Button>{!expressionChannel && <><div className="model-transform" role="toolbar" aria-label="插值"><button type="button" aria-pressed={keyMode(animDoc, bone?.name, animChannel, animTime) === "linear"} disabled={!hasKey || expressionChannel || animBusy} onClick={() => saveMode("linear")}>线性</button><button type="button" aria-pressed={keyMode(animDoc, bone?.name, animChannel, animTime) === "catmullrom"} disabled={!hasKey || expressionChannel || animBusy} onClick={() => saveMode("catmullrom")}>平滑</button><button type="button" aria-pressed={keyMode(animDoc, bone?.name, animChannel, animTime) === "step"} disabled={!hasKey || expressionChannel || animBusy} onClick={() => saveMode("step")}>阶跃</button></div><label className="model-vec"><span>帧</span><input aria-label="帧时间" type="number" min="0" step="any" disabled={!operationKeys.length || animBusy} value={operationKeys.length ? firstSelectedTime : ""} onChange={event => retimeKey(event.target.value)} /></label><Button onClick={() => setTimelineView("curve")}>编辑曲线</Button></>}{expressionChannel && <section className="model-molang" aria-label="Molang 通道"><h3>Molang 预览</h3><p>上方数值随时间计算。表达式通道不接受数值覆盖，请在源文件中编辑。</p><pre>{JSON.stringify(channelSource, null, 2)}</pre></section>}<p className="model-texture-note">{bone ? "数值是相对静止姿势的变化，记在当前时间。" : "先选中一根骨骼。"}</p><div className="model-transform" role="toolbar" aria-label="效果"><button type="button" aria-pressed={effectTab === "sound"} onClick={() => setEffectTab("sound")}>声音</button><button type="button" aria-pressed={effectTab === "particle"} onClick={() => setEffectTab("particle")}>粒子</button><button type="button" aria-pressed={effectTab === "instruction"} onClick={() => setEffectTab("instruction")}>指令</button></div>{effectTab === "sound" && <SoundEditor key={animationContext.current + "|" + animTime + "|" + JSON.stringify(soundAt)} time={animTime} row={soundAt} error={soundState.error} disabled={!animDoc || animBusy || playing} onSave={saveAnimChange} />}{effectTab === "particle" && <ParticleEditor key={animationContext.current + "|" + animTime + "|" + (particleAt ? particleAt.key : "")} time={animTime} row={particleAt} error={particleState.error} disabled={!animDoc || animBusy || playing} onSave={saveAnimChange} />}{effectTab === "instruction" && <InstructionEditor key={animationContext.current + "|" + animTime + "|" + (instructionAt ? instructionAt.key : "")} time={animTime} row={instructionAt} error={instructionState.error} disabled={!animDoc || animBusy || playing} onSave={saveAnimChange} />}</aside>}
       {desk === "display" && slotPose && <aside className="model-panel model-props model-display-props"><h2>{displaySlots.find(item => item[0] === displaySlot)[1]}</h2><p className="model-texture-note">{slotSaved ? "这个槽位已在草稿中，保存模型后写入几何文件，不进入游戏骨骼。" : "当前是参考姿势。改动任意数值后才写入草稿。"}</p><Vec3 label="旋转" step={1} value={slotPose.rotation} onChange={rotation => changeDisplay({ rotation })} /><Vec3 label="位移" value={slotPose.translation} onChange={translation => changeDisplay({ translation })} /><Vec3 label="缩放" step={0.05} value={slotPose.scale} onChange={scale => changeDisplay({ scale })} /><div className="model-tools"><Button onClick={() => changeDisplay(displayPresets[displaySlot])}>填入参考姿势</Button><Button disabled={!slotSaved} onClick={resetDisplay}>清除</Button></div></aside>}
       {desk === "edit" && <aside className="model-panel model-props"><h2>元素</h2>
         {markedCubes.length > 0 && <CubeBoneMove key={(doc?.path || "") + identifier} bones={geometry.bones} count={markedCubes.length} disabled={saving} keepPose={keepMovePose} onKeepPose={setKeepMovePose} onMove={moveMarkedCubes} />}
@@ -1215,11 +1230,34 @@ export function ModelStudioPage({ request, onBack, onLeave }) {
           <Vec3 label="轴心" value={cube.pivot || cube.origin} onChange={pivot => edit(bones => bones.map(item => item.name === bone.name ? { ...item, cubes: item.cubes.map((itemCube, index) => index === picked.cube ? { ...itemCube, pivot } : itemCube) } : item))} />
           <Vec3 label="旋转" value={cube.rotation || [0, 0, 0]} onChange={rotation => edit(bones => bones.map(item => item.name === bone.name ? { ...item, cubes: item.cubes.map((itemCube, index) => index === picked.cube ? { ...itemCube, rotation } : itemCube) } : item))} />
           <label className="model-vec"><span>膨胀</span><input aria-label="膨胀" type="number" step="0.5" value={cube.inflate || 0} onChange={event => edit(bones => bones.map(item => item.name === bone.name ? { ...item, cubes: item.cubes.map((itemCube, index) => index === picked.cube ? { ...itemCube, inflate: Number(event.target.value) } : itemCube) } : item))} /></label>
+          {uvFace && cube.uv?.[uvFace]?.dgn_texture && marks.length <= 1 && <label className="model-vec">
+            <span>材质</span>
+            <input aria-label="当前面材质名" maxLength={128} placeholder="沿用默认" key={JSON.stringify([cube.dgnId,uvFace,cube.uv[uvFace].material_instance])}
+              defaultValue={cube.uv[uvFace].material_instance || ""}
+              onKeyDown={event=>{if(event.key==="Escape"){event.currentTarget.value=cube.uv[uvFace].material_instance || "";event.currentTarget.blur();}else if(event.key==="Enter")event.currentTarget.blur();}}
+              onBlur={event=>{
+                const value=event.currentTarget.value.trim();
+                if(value===(cube.uv[uvFace].material_instance||""))return;
+                edit(bones=>editFaceUv(bones,[{bone:bone.name,cube:picked.cube}],uvFace,face=>{
+                  const next={...face};
+                  if(value)next.material_instance=value;else delete next.material_instance;
+                  return next;
+                }));
+              }}/>
+          </label>}
           <label className="model-check"><input type="checkbox" checked={!!cube.mirror} onChange={event => edit(bones => bones.map(item => item.name === bone.name ? { ...item, cubes: item.cubes.map((itemCube, index) => index === picked.cube ? { ...itemCube, mirror: event.target.checked } : itemCube) } : item))} />镜像贴图</label>
           <div className="model-tools"><Button onClick={() => edit(bones => editFaceUv(bones, picksOf(bones), uvFace, rotateFace))}>{uvFace ? "旋转这一面" : "旋转各面"}</Button><Button onClick={() => edit(bones => editFaceUv(bones, picksOf(bones), uvFace, face => scaleFace(face, 2)))}>放大 UV</Button><Button onClick={() => edit(bones => editFaceUv(bones, picksOf(bones), uvFace, face => scaleFace(face, 0.5)))}>缩小 UV</Button></div>{uvFace && <p className="model-texture-note">当前面：{uvFace === "up" ? "上" : uvFace === "down" ? "下" : uvFace === "north" ? "北" : uvFace === "south" ? "南" : uvFace === "east" ? "东" : "西"}</p>}{Array.isArray(cube.uv) ? <label className="model-vec"><span>UV</span><input aria-label="U" type="number" value={cube.uv[0] || 0} onChange={event => edit(bones => bones.map(item => item.name === bone.name ? { ...item, cubes: item.cubes.map((itemCube, index) => index === picked.cube ? { ...itemCube, uv: [Number(event.target.value), itemCube.uv[1] || 0] } : itemCube) } : item))} /><input aria-label="V" type="number" value={cube.uv[1] || 0} onChange={event => edit(bones => bones.map(item => item.name === bone.name ? { ...item, cubes: item.cubes.map((itemCube, index) => index === picked.cube ? { ...itemCube, uv: [itemCube.uv[0] || 0, Number(event.target.value)] } : itemCube) } : item))} /></label> : <p>这个立方体使用按面 UV，此处不把它改成盒子 UV。</p>}
-          <section className="model-vertex-edit" aria-label="立方体顶点"><h3>顶点</h3><div className="model-tools"><Button onClick={extrudeSelectedFace}>挤出这一面</Button><Button onClick={() => reshapeFace('out')}>推出</Button><Button onClick={() => reshapeFace('in')}>收回</Button><Button onClick={() => reshapeFace('inset')}>收缩</Button><Button onClick={extrudeSelectedFace}>挤出这一面</Button><Button onClick={() => edit(bones => setCubeVertices(bones, bone.name, picked.cube, defaultVertices(cube)))}>恢复盒子</Button><Button aria-label="顶点镜像X" onClick={() => edit(bones => mirrorVertices(bones, bone.name, picked.cube, vertexSelection, 0))}>镜像X</Button><Button aria-label="顶点镜像Y" onClick={() => edit(bones => mirrorVertices(bones, bone.name, picked.cube, vertexSelection, 1))}>镜像Y</Button><Button aria-label="顶点镜像Z" onClick={() => edit(bones => mirrorVertices(bones, bone.name, picked.cube, vertexSelection, 2))}>镜像Z</Button></div><label className="model-vec"><span>距离</span><input aria-label="面距离" type="number" step="0.5" value={faceDistance} onChange={event => setFaceDistance(event.target.value)} /></label><label className="model-vec"><span>切开</span><select aria-label="切开轴向" value={splitAxis} onChange={event => setSplitAxis(event.target.value)}><option value="0">X</option><option value="1">Y</option><option value="2">Z</option></select><input aria-label="切开段数" type="number" min="2" max="8" step="1" value={splitCount} onChange={event => setSplitCount(event.target.value)} /></label><Button onClick={splitSelectedCube}>切开</Button><Button onClick={convertSelectedCube}>转为网格</Button><Select aria-label="顶点索引" value={String(vertexIndex)} options={vertices.map((_, index) => ({ value: String(index), label: "顶点 " + index }))} onChange={value => { const index = Number(value); setVertexIndex(index); setVertexSelection([index]); }} />{vertexSelection.length > 1 ? <label className="model-vec"><span>坐标</span>{["X", "Y", "Z"].map((axis, index) => { const values = vertexSelection.map(item => vertices[item]?.[index]); const same = values.length > 0 && values.every(item => item === values[0]); return <PropertyInput key={vertexSelection.join(",") + axis} label={"坐标" + axis} value={same ? values[0] : null} onCommit={value => Number.isFinite(value) && !!edit(bones => setVertexComponent(bones, bone.name, picked.cube, vertexSelection, index, value))} />; })}</label> : <Vec3 label="坐标" value={vertices[vertexIndex] || [0, 0, 0]} onChange={value => { const next = vertices.map(point => point.slice()); next[vertexIndex] = value; edit(bones => setCubeVertices(bones, bone.name, picked.cube, next)); }} />}<p className="model-texture-note">角点也显示在中间预览。编辑后使用自定义顶点；恢复到盒子角点会自动清除。膨胀只推动预览中的角点，不改保存的坐标；位于盒子中心面上的角点不会沿该方向移动。暂不支持边/面拓扑操作。</p></section>
+          <section className="model-vertex-edit" aria-label="立方体顶点"><h3>顶点</h3><div className="model-tools"><Button onClick={extrudeSelectedFace}>挤出这一面</Button><Button onClick={() => reshapeFace('out')}>推出</Button><Button onClick={() => reshapeFace('in')}>收回</Button><Button onClick={() => reshapeFace('inset')}>收缩</Button><Button onClick={() => edit(bones => setCubeVertices(bones, bone.name, picked.cube, defaultVertices(cube)))}>恢复盒子</Button><Button aria-label="顶点镜像X" onClick={() => edit(bones => mirrorVertices(bones, bone.name, picked.cube, vertexSelection, 0))}>镜像X</Button><Button aria-label="顶点镜像Y" onClick={() => edit(bones => mirrorVertices(bones, bone.name, picked.cube, vertexSelection, 1))}>镜像Y</Button><Button aria-label="顶点镜像Z" onClick={() => edit(bones => mirrorVertices(bones, bone.name, picked.cube, vertexSelection, 2))}>镜像Z</Button></div><label className="model-vec"><span>距离</span><input aria-label="面距离" type="number" step="0.5" value={faceDistance} onChange={event => setFaceDistance(event.target.value)} /></label><label className="model-vec"><span>切开</span><select aria-label="切开轴向" value={splitAxis} onChange={event => setSplitAxis(event.target.value)}><option value="0">X</option><option value="1">Y</option><option value="2">Z</option></select><input aria-label="切开段数" type="number" min="2" max="8" step="1" value={splitCount} onChange={event => setSplitCount(event.target.value)} /></label><Button onClick={splitSelectedCube}>切开</Button><Button onClick={convertSelectedCube}>转为网格</Button><Select aria-label="顶点索引" value={String(vertexIndex)} options={vertices.map((_, index) => ({ value: String(index), label: "顶点 " + index }))} onChange={value => { const index = Number(value); setVertexIndex(index); setVertexSelection([index]); }} />{vertexSelection.length > 1 ? <label className="model-vec"><span>坐标</span>{["X", "Y", "Z"].map((axis, index) => { const values = vertexSelection.map(item => vertices[item]?.[index]); const same = values.length > 0 && values.every(item => item === values[0]); return <PropertyInput key={vertexSelection.join(",") + axis} label={"坐标" + axis} value={same ? values[0] : null} onCommit={value => Number.isFinite(value) && !!edit(bones => setVertexComponent(bones, bone.name, picked.cube, vertexSelection, index, value))} />; })}</label> : <Vec3 label="坐标" value={vertices[vertexIndex] || [0, 0, 0]} onChange={value => { const next = vertices.map(point => point.slice()); next[vertexIndex] = value; edit(bones => setCubeVertices(bones, bone.name, picked.cube, next)); }} />}<p className="model-texture-note">角点也显示在中间预览。编辑后使用自定义顶点；恢复到盒子角点会自动清除。膨胀只推动预览中的角点，不改保存的坐标；位于盒子中心面上的角点不会沿该方向移动。暂不支持边/面拓扑操作。</p></section>
         </>}
-        {picked?.mesh && bone?.poly_mesh && <section className="model-vertex-edit" aria-label="网格"><h3>网格</h3><Select aria-label="网格顶点" value={String(meshWelds.includes(vertexIndex) ? vertexIndex : meshWelds[0])} options={meshWelds.map(index => ({ value: String(index), label: "顶点 " + index }))} onChange={value => { const index = Number(value); setVertexIndex(index); setVertexSelection([index]); }} /><Vec3 label="坐标" value={meshPoint} disabled={!meshWelds.length} onChange={value => edit(bones => setMeshVertex(bones, bone.name, meshWelds.includes(vertexIndex) ? vertexIndex : meshWelds[0], value))} /><Button onClick={() => { const next = (bone.dgn_mesh_welds || []).reduce((max, id) => Math.max(max, id), -1) + 1; if (edit(bones => addMeshVertex(bones, bone.name, bone.pivot || [0, 0, 0]), { bone: bone.name, cube: null, mesh: true })) { setVertexIndex(next); setVertexSelection([next]); setNotice("已新建顶点，可一次撤销"); } }}>新建顶点</Button><Button onClick={() => { if (edit(bones => addMeshFace(bones, bone.name, vertexSelection))) setNotice("已用所选顶点建面，可一次撤销"); }}>建面</Button>{bone.poly_mesh.polys.length > 0 && <Select aria-label="网格面" value={String(Math.min(meshFace, bone.poly_mesh.polys.length - 1))} options={bone.poly_mesh.polys.map((_, index) => ({ value: String(index), label: "面 " + (index + 1) }))} onChange={value => setMeshFace(Number(value))} />}<Button disabled={!bone.poly_mesh.polys.length} onClick={() => edit(bones => removeMeshFace(bones, bone.name, Math.min(meshFace, bone.poly_mesh.polys.length - 1)))}>删除这一面</Button><Button disabled={!bone.poly_mesh.polys.length} onClick={() => { const index = Math.min(meshFace, bone.poly_mesh.polys.length - 1); if (edit(bones => subdivideMeshFace(bones, bone.name, index))) setNotice("已把这一面分成四块，共享边已切开，可一次撤销"); }}>细分这一面</Button><Button disabled={!meshWelds.length} onClick={() => edit(bones => removeMeshVertex(bones, bone.name, meshWelds.includes(vertexIndex) ? vertexIndex : meshWelds[0]))}>删除顶点</Button><Button onClick={() => edit(bones => removeMesh(bones, bone.name), { bone: bone.name, cube: null })}>删除网格</Button><p className="model-texture-note">新建顶点后，在顶点工具里选 3 或 4 个点再建面。删除顶点会去掉用到它的面。细分会切开当前这一面，并在相邻面的共享边上插入同一个中点。右侧贴图面板可以把当前贴图分给选中的这一面。每根骨骼只有一个网格。</p></section>}{!bone && <p>从左侧选择骨骼或立方体。新建骨骼会挂在当前骨骼下。</p>}
+        {picked?.mesh && bone?.poly_mesh && <section className="model-vertex-edit" aria-label="网格"><h3>网格</h3><Select aria-label="网格顶点" value={String(meshWelds.includes(vertexIndex) ? vertexIndex : meshWelds[0])} options={meshWelds.map(index => ({ value: String(index), label: "顶点 " + index }))} onChange={value => { const index = Number(value); setVertexIndex(index); setVertexSelection([index]); }} /><Vec3 label="坐标" value={meshPoint} disabled={!meshWelds.length} onChange={value => edit(bones => setMeshVertex(bones, bone.name, meshWelds.includes(vertexIndex) ? vertexIndex : meshWelds[0], value))} /><Button onClick={() => { const next = (bone.dgn_mesh_welds || []).reduce((max, id) => Math.max(max, id), -1) + 1; if (edit(bones => addMeshVertex(bones, bone.name, bone.pivot || [0, 0, 0]), { bone: bone.name, cube: null, mesh: true })) { setVertexIndex(next); setVertexSelection([next]); setNotice("已新建顶点，可一次撤销"); } }}>新建顶点</Button><Button onClick={() => { if (edit(bones => addMeshFace(bones, bone.name, vertexSelection))) setNotice("已用所选顶点建面，可一次撤销"); }}>建面</Button>{bone.poly_mesh.polys.length > 0 && <Select aria-label="网格面" value={String(Math.min(meshFace, bone.poly_mesh.polys.length - 1))} options={bone.poly_mesh.polys.map((_, index) => ({ value: String(index), label: "面 " + (index + 1) }))} onChange={value => setMeshFace(Number(value))} />}<Button disabled={!bone.poly_mesh.polys.length} onClick={() => edit(bones => removeMeshFace(bones, bone.name, Math.min(meshFace, bone.poly_mesh.polys.length - 1)))}>删除这一面</Button><Button disabled={!bone.poly_mesh.polys.length} onClick={() => { const index = Math.min(meshFace, bone.poly_mesh.polys.length - 1); if (edit(bones => subdivideMeshFace(bones, bone.name, index))) setNotice("已把这一面分成四块，共享边已切开，可一次撤销"); }}>细分这一面</Button>
+        {bone.poly_mesh.polys.length > 0 && <div className="model-tools">
+          {[["triangulate","三角化"],["joinTriangles","合并三角面"],["reverse","翻转法线"],["rotateUv","旋转面 UV"],["mirrorUv","镜像面 UV"],["flipV","上下翻转 UV"],["scaleUp","放大面 UV"],["scaleDown","缩小面 UV"]].map(([action,label]) => {
+            const index = Math.min(meshFace,bone.poly_mesh.polys.length-1);
+            return <Button key={action} disabled={action==="triangulate" && bone.poly_mesh.polys[index].length!==4 || action==="joinTriangles" && bone.poly_mesh.polys[index].length!==3}
+              onClick={() => edit(bones => editMeshFace(bones,bone.name,index,action))}>{label}</Button>;
+          })}
+        </div>}
+        <Button disabled={!meshWelds.length} onClick={() => edit(bones => removeMeshVertex(bones, bone.name, meshWelds.includes(vertexIndex) ? vertexIndex : meshWelds[0]))}>删除顶点</Button><Button onClick={() => edit(bones => removeMesh(bones, bone.name), { bone: bone.name, cube: null })}>删除网格</Button><p className="model-texture-note">新建顶点后，在顶点工具里选 3 或 4 个点再建面。删除顶点会去掉用到它的面。细分会切开当前这一面，并在相邻面的共享边上插入同一个中点。右侧贴图面板可以把当前贴图分给选中的这一面。每根骨骼只有一个网格。</p></section>}{!bone && <p>从左侧选择骨骼或立方体。新建骨骼会挂在当前骨骼下。</p>}
       </aside>}
       {<TextureDesk onMaterialPreview={setMaterialUrls} onAssignMaterial={assignMaterial} materialCount={marks.length || (cube ? 1 : 0) || (picked?.mesh && bone?.poly_mesh?.polys?.length ? 1 : 0)} onExportPacked={exportProject} role={desk} onFace={setUvFace} uvFace={uvFace} paintActions={paintActions} solid={solid} onSolid={setSolid} geometryPath={doc.path} worldId={opened.worldId} textureWidth={geometry.textureWidth || 64} textureHeight={geometry.textureHeight || 64} onTextureSize={(key, value) => setDoc(current => ({ ...current, geometries: current.geometries.map(item => item.identifier === identifier ? { ...item, [key]: Number(value) } : item) }))} bones={geometry.bones || []} picked={picked} onPick={(boneName, index) => chooseCube(boneName, index, false)} onUv={(boneName, index, uv) => replaceBones(bonesRef.current.map(item => item.name === boneName ? { ...item, cubes: (item.cubes || []).map((itemCube, cubeIndex) => cubeIndex === index ? { ...itemCube, uv } : itemCube) } : item))} onUvEnd={() => commitHistory(bonesRef.current)} onPack={bones => { commitHistory(replaceBones(bones)); setUvFace(""); setNotice("已排列 UV，可撤销；保存模型后写回文件"); }} onPreview={setTextureUrl} />}
       {desk === "animate" && <section className="model-panel model-timeline">

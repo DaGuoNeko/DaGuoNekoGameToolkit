@@ -98,6 +98,7 @@ test("unknown MCStudio builds use runtime auto-join probing without gaining isol
   const result = await inspectEngine(exe);
   assert.equal(result.version, "3.11.0.500000");
   assert.equal(result.profile.adaptive, true);
+  assert.deepEqual(result.capabilities, {autoJoin:"probe",isolatedHost:"unavailable",isolatedClient:"unavailable"});
   assert.equal(result.profile.autoJoin, true);
   assert.equal(result.profile.isolatedHost, false);
   assert.equal(result.profile.remoteNetwork, false);

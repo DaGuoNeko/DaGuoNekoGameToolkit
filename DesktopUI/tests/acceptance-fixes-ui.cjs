@@ -20,13 +20,17 @@ const { artifactPath, artifactRoot } = require("./fixtures/artifacts.cjs");
       const inventory = process.mainModule.require(helper).inventory;
       const before = performance.now();
       const own = inventory([path.basename(process.execPath)]).find(item => item.pid === process.pid);
-      return { packaged: app.isPackaged, found: !!own, pathMatches: own?.path.toLowerCase() === process.execPath.toLowerCase(), sidValid: /^S-\d-/.test(own?.ownerSid), sameOwner: own?.ownerSid === own?.currentSid, elapsed: performance.now() - before, fields: Object.keys(own || {}).sort() };
+      return { packaged: app.isPackaged, found: !!own, pathMatches: own?.path.toLowerCase() === process.execPath.toLowerCase(), sidValid: /^S-\d-/.test(own?.ownerSid), sameOwner: own?.ownerSid === own?.currentSid,
+        parentMatches: own?.parentPid === process.ppid, created: Number.isSafeInteger(own?.createdMs) && own.createdMs > 0 && own.createdMs <= Date.now(),
+        elapsed: performance.now() - before, fields: Object.keys(own || {}).sort() };
     }, helper);
     assert.equal(result.found, true); assert.equal(result.pathMatches, true); assert.equal(result.sameOwner, true); assert.equal(result.sidValid, true);
-    assert.deepEqual(result.fields, ["currentSid", "name", "ownerSid", "path", "pid"]);
+    assert.equal(result.parentMatches, true);
+    assert.equal(result.created, true);
+    assert.deepEqual(result.fields, ["createdMs", "currentSid", "name", "ownerSid", "parentPid", "path", "pid"]);
     if (process.env.DGN_GAME_TEST_EXE) assert.equal(result.packaged, true);
     page = await app.firstWindow(); page.setDefaultTimeout(15000); page.on("pageerror", error => errors.push(error.message));
-    await app.evaluate(({ BrowserWindow }) => { const win = BrowserWindow.getAllWindows()[0]; win.webContents.setBackgroundThrottling(false); win.setSize(1440, 900); win.show(); win.focus(); });
+    await app.evaluate(({ BrowserWindow }) => { const win = BrowserWindow.getAllWindows()[0]; win.webContents.setBackgroundThrottling(false); win.setSize(1440, 900); });
     await page.getByRole("heading", { name: "存档", exact: true }).waitFor();
     await page.getByRole("button", { name: "模组与资源", exact: true }).click();
     await page.getByRole("button", { name: "NPC皮肤", exact: true }).click();

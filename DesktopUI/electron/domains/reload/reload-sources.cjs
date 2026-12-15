@@ -106,6 +106,8 @@ class ReloadSources {
       canRestart: false,
       changed: false,
       activeSources: worker.session.sourceRoots || [],
+      sharedSources: require("../../../shared/source-sharing.cjs").sharedSources(worker.session.sourceRoots,
+        this.sessions.workers.map(w => w.session).filter(Boolean),worker.session.id),
       sessionId: worker.session.id,
       worldId: worker.session.worldId,
       profileName: worker.session.profileName,
@@ -200,6 +202,9 @@ class ReloadSources {
       const world = await this.sessions.worlds.inspect(latest.world);
       if (!world.present || !world.ready || world.deleted)
         throw Error("目标存档不可用，请先恢复存档目录");
+      // 严格预检失败必须保留旧主机。真正启动时再次核对实际来源。
+      if (this.sessions.checkWorldAssets)
+        await this.sessions.checkWorldAssets(worker.session.worldId, "strict", latest.config);
       await this.sessions.previewWorld(worker.session.worldId, {
         sessionId: worker.session.id,
         snapshot: latest.snapshot,

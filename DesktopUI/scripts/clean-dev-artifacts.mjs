@@ -1,4 +1,4 @@
-import { readdir, readFile, rm, stat } from "node:fs/promises";
+import { readdir, readFile, rm, realpath, lstat } from "node:fs/promises";
 import path from "node:path";
 
 const root = path.resolve("..", ".miao", "work");
@@ -20,8 +20,8 @@ const now = Date.now();
 const systemNames = new Set(["Thumbs.db", ".DS_Store", "desktop.ini", "ehthumbs.db"]);
 
 async function realDirectory(value) {
-  const info = await stat(value);
-  return info.isDirectory() && path.resolve(value).toLowerCase() === value.toLowerCase();
+  const info = await lstat(value);
+  return info.isDirectory() && !info.isSymbolicLink() && (await realpath(value)).toLowerCase() === path.resolve(value).toLowerCase();
 }
 
 async function cleanSystemFiles(directory) {
@@ -73,25 +73,25 @@ async function main() {
       const manifestPath = path.join(directory, "manifest.json");
       let manifest;
       try {
+        if (!await realDirectory(directory) || !(await lstat(manifestPath)).isFile()) throw Error("任务目录或清单异常");
         manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+        if (manifest.id !== entry.name || manifest.schema !== 1 || !Number.isFinite(Date.parse(manifest.createdAt))) throw Error("任务身份不一致");
       } catch {
         console.log(`孤儿产物（未自动删除） ${directory}`);
         continue;
       }
       const expiresAt = Date.parse(manifest.expiresAt || "");
-      if (manifest.preserve === true || !Number.isFinite(expiresAt) || expiresAt > now) continue;
+      if (manifest.preserve === true || manifest.status === "running" || !Number.isFinite(expiresAt) || expiresAt > now) continue;
       console.log(`${apply ? "删除" : "将删除"} ${directory}`);
-      if (apply) await rm(directory, { recursive: true, force: true });
+      if (apply && path.dirname(directory) === root && await realDirectory(directory))
+        await rm(directory, { recursive: true, force: true });
     }
   }
   if (await realDirectory(legacyRoot).catch(() => false)) {
     for (const entry of await readdir(legacyRoot, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
       const directory = path.join(legacyRoot, entry.name);
-      const info = await stat(directory);
-      if (info.mtimeMs > now - 3 * 86400000) continue;
-      console.log(`${apply ? "删除旧临时产物" : "将删除旧临时产物"} ${directory}`);
-      if (apply) await rm(directory, { recursive: true, force: true });
+      console.log(`旧临时目录未登记（未自动删除） ${directory}`);
     }
     if (apply && !(await readdir(legacyRoot)).length) await rm(legacyRoot, { recursive: true, force: true });
   }

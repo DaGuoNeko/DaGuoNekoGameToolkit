@@ -89,6 +89,20 @@ test("capture keeps raw metadata, refuses resized/changed targets and treats ide
   f.r.captureWindow=async()=>{f.b.stateSequence++;return {data:Buffer.from("x"),width:800,height:500};};
   await assert.rejects(f.r.call("capture_client_window",target),/WORLD_CHANGED/);
 });
+test("capture rejects regressing game frame timestamps even when pixels change", async()=>{
+  const f=fixture(),target={sessionId:"s",generation:1};
+  let time=1000;
+  f.r.captureWindow=async()=>({data:Buffer.from("pixels"+time),width:800,height:500,frameTimestamp:time,frameTimestampClock:"qpc_100ns"});
+  const capture=async()=>JSON.parse((await f.r.call("capture_client_window",target)).content[1].text);
+  assert.equal((await capture()).freshness,"unknown");
+  time=999;
+  await assert.rejects(capture(), /CAPTURE_STALE_FRAME/);
+  time=1000;
+  await assert.rejects(capture(), /CAPTURE_STALE_FRAME/);
+  time=1001;
+  assert.equal((await capture()).freshness,"newer_than_previous");
+});
+
 test("assertion resolution requires the exact current ID and never sends close or repeats a failed ignore",async()=>{
   const f=fixture();let sent=0;f.native.assertions=[{id:"one",ignore:{enabled:true}}];
   f.r.inspectWindow=async(rt,w,b,id)=>{if(id){sent++;throw Error("RESULT_UNKNOWN");}return f.native;};

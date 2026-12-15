@@ -212,6 +212,23 @@ test("slow discovery cannot attach to a stopped or replaced client; query failur
   );
   assert.equal(f.logs.records.get(f.workers[0].session.id).files.size, 0);
 });
+test("log discovery waits for guest initialization and a stopped process does not create a new error",async t=>{
+  const f=await fixture(t),worker=f.workers[0],events=[];
+  f.logs.onError=e=>events.push(e);
+  worker.session.playerNameStatus="applying";
+  await f.logs.tick();
+  assert.equal(f.queries(),1);
+  worker.session.playerNameStatus="applied";
+  const discover=f.logs.discover;
+  f.logs.discover=async(...args)=>{
+    if(args[2]!==worker)return discover(...args);
+    worker.stopping=Promise.resolve();
+    throw Error("GAME_OWNERSHIP_CHANGED");
+  };
+  await f.logs.tick();
+  assert.deepEqual(events,[]);
+  assert.equal(f.logs.records.get(worker.session.id).failure,undefined);
+});
 test("native helper validates response paths and refuses a foreign parent process", async () => {
   const worker = {
     session: { pid: process.ppid + 1000000 },

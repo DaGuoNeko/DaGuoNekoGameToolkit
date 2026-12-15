@@ -49,7 +49,14 @@ class DgnTerrainBatch(object):
         states={k.encode('utf-8') if isinstance(k,unicode) else k:v.encode('utf-8') if isinstance(v,unicode) else v for k,v in b['states'].items()}
         aux=self.states.GetBlockAuxValueFromStates(name,states)
         if aux is None or aux<0: raise RuntimeError('Unsupported block states: '+name)
+        # 含水方块变为空气时会释放水源。仅清除本次替换产生的、与原附加层相同的流体。
+        previous=self.read(pos)
         self.info.SetBlockNew(tuple(pos),{'name':name,'aux':aux},0,self.data['dimension'],True,False)
+        released=previous.get('liquid')
+        if released and name=='minecraft:air' and not b.get('liquid'):
+            current=self.info.GetBlockNew(tuple(pos),self.data['dimension'])
+            if current and current.get('name')==released['name'] and current.get('aux',0)==released['aux']:
+                self.info.SetBlockNew(tuple(pos),{'name':name,'aux':aux},0,self.data['dimension'],True,False)
         liquid=b.get('liquid')
         currentLiquid=self.info.GetLiquidBlock(tuple(pos),self.data['dimension'])
         if liquid or (currentLiquid and currentLiquid.get('name')!=name):
@@ -65,12 +72,6 @@ class DgnTerrainBatch(object):
             for w in self.data['writes']:
                 wanted=w['before'] if self.data['op']=='undo' else w['after']
                 actual=self.read(w['pos'])
-                if wanted.get('liquid') or wanted.get(b'liquid') or self.liquidSkipped:
-                    self.liquidSkipped=True
-                    done+=1
-                    continue
-                if self.liquidSkipped or wanted.get('liquid'):
-                    actual.pop('liquid',None); wanted=__import__('copy').deepcopy(wanted); wanted.pop('liquid',None)
                 if actual!=wanted: raise RuntimeError('Block readback mismatch at '+str(w['pos']))
                 done+=1
             import serverlevel
@@ -179,31 +180,81 @@ x,z=int(math.floor(pos[0])),int(math.floor(pos[2]))
 info=factory.CreateBlockInfo(api.GetLevelId())
 states=factory.CreateBlockState(api.GetLevelId())
 def read(y):
-    b=info.GetBlockNew((x,y,z),dimension)
-    if not b or not b.get('name'): raise RuntimeError('Block unavailable at Y '+str(y))
-    s=states.GetBlockStates((x,y,z),dimension)
-    e=info.GetBlockEntityData(dimension,(x,y,z)) if b.get('name')!='minecraft:air' else None
-    return {'name':b.get('name'),'aux':b.get('aux',0),'states':s or {},'entity':e}
-def write(y,b):
-    name=b['name'].encode('utf-8') if isinstance(b['name'],unicode) else b['name']
-    st={k.encode('utf-8') if isinstance(k,unicode) else k:v.encode('utf-8') if isinstance(v,unicode) else v for k,v in (b.get('states') or {}).items()}
-    aux=states.GetBlockAuxValueFromStates(name,st)
-    if aux is None or aux<0: aux=b.get('aux',0)
-    info.SetBlockNew((x,y,z),{'name':name,'aux':aux},0,dimension,True,False)
-    if b.get('entity') is not None: info.SetBlockEntityData(dimension,(x,y,z),b['entity'])
-before=[]
-for y in ys: before.append({'y':int(y),'block':read(int(y))})
-writeResult=[]
-try:
-    for item in before:
-        write(item['y'],{'name':'minecraft:stone','states':{},'entity':None,'aux':0})
-        writeResult.append({'y':item['y'],'ok':True,'block':read(item['y'])})
-finally:
-    restored=[]
-    for item in before:
-        write(item['y'],item['block'])
-        restored.append({'y':item['y'],'block':read(item['y'])})
-_result={'dimension':dimension,'position':[x,pos[1],z],'before':before,'write':writeResult,'readback':writeResult,'restored':restored}`;
+    p=(x,y,z)
+    b=info.GetBlockNew(p,dimension)
+    if not b or not b.get('name') or b.get('aux') is None: raise RuntimeError('BLOCK_UNAVAILABLE')
+    s=states.GetBlockStates(p,dimension)
+    if s is None:
+        if b['name']!='minecraft:air': raise RuntimeError('STATES_UNAVAILABLE')
+        s={}
+    e=info.GetBlockEntityData(dimension,p) if b['name']!='minecraft:air' else None
+    return {'name':b['name'],'aux':b['aux'],'states':dict(s),'entity':e,'liquid':info.GetLiquidBlock(p,dimension)}
+def put(y,name,aux):
+    return info.SetBlockNew((x,y,z),{'name':name,'aux':aux},0,dimension,True,False)
+def probe():
+    before,writes,reads,restored=[],[],[],[]
+    result={'ok':False,'dimension':dimension,'position':[x,pos[1],z],'before':before,'write':writes,'readback':reads,'restored':restored}
+    plan=[]
+    for y in ys:
+        try:
+            block=read(y)
+            if block['entity'] is not None or block['liquid'] is not None: raise RuntimeError('UNSAFE_BLOCK')
+            before.append({'y':y,'block':block})
+            name=block['name']
+            aux=states.GetBlockAuxValueFromStates(name,block['states']) if block['states'] else block['aux']
+            if aux is None or aux<0: raise RuntimeError('UNSUPPORTED_STATES')
+            target='minecraft:glass' if name=='minecraft:stone' else 'minecraft:stone'
+            expected=states.GetBlockStatesFromAuxValue(target,0)
+            if expected is None: raise RuntimeError('TEST_STATES_UNAVAILABLE')
+            plan.append((y,block,aux,{'name':target,'aux':0,'states':expected,'entity':None,'liquid':None}))
+        except Exception as error:
+            result.update({'failedY':y,'error':str(error)})
+            return result
+    touched=[]
+    try:
+        for y,block,aux,target in plan:
+            if player not in api.GetPlayerList() or factory.CreateDimension(player).GetEntityDimensionId()!=dimension or read(y)!=block:
+                raise RuntimeError('TARGET_CHANGED')
+            touched.append((y,block,aux))
+            w={'y':y,'ok':False,'block':target}
+            writes.append(w)
+            try:
+                w['ok']=put(y,target['name'],0) is True
+                if not w['ok']: w['error']='WRITE_REJECTED'
+            except Exception as error:
+                w['error']=str(error)
+            r={'y':y,'ok':False}
+            reads.append(r)
+            r['block']=read(y)
+            r['ok']=r['block']==target
+            if not w['ok'] or not r['ok']:
+                result.update({'failedY':y,'error':w.get('error','READBACK_MISMATCH')})
+                break
+    except Exception as error:
+        result.update({'failedY':y,'error':str(error)})
+    finally:
+        for y,block,aux in touched:
+            r={'y':y,'ok':False}
+            restored.append(r)
+            try:
+                try:
+                    unchanged=read(y)==block
+                except Exception:
+                    unchanged=False
+                if not unchanged and put(y,block['name'],aux) is not True:
+                    r['error']='RESTORE_REJECTED'
+            except Exception as error:
+                r['error']=str(error)
+            try:
+                r['block']=read(y)
+                if r['block']!=block: r.setdefault('error','RESTORE_MISMATCH')
+                r['ok']='error' not in r
+            except Exception as error:
+                r.setdefault('error',str(error))
+    if not all(r['ok'] for r in restored): result['restoreError']='RESTORE_FAILED'
+    result['ok']='error' not in result and 'restoreError' not in result and len(restored)==len(ys)
+    return result
+_result=probe()`;
 }
 function startCode(data) {
   return "# DGN_TERRAIN_START\n" + runtime + `\n_dgn_data=${payload(data)}\n_dgn_previous=globals().get('_dgn_terrain_batch')\nif _dgn_previous and _dgn_previous.result['phase']=='loading': raise RuntimeError('Terrain batch busy')\n_dgn_terrain_batch=DgnTerrainBatch(_dgn_data)\n_dgn_terrain_batch.start()\n_result={'accepted':True}`;

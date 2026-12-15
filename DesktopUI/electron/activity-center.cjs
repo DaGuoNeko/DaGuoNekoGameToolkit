@@ -128,7 +128,7 @@ class ActivityCenter extends EventEmitter {
   }
   start(method, meta = {}) {
     const task = {
-      id: crypto.randomUUID(), method, title: meta.title || label(method), projectId: meta.projectId || null,
+      id: crypto.randomUUID(), method, title: meta.title || label(method), projectId: meta.projectId || null, worldId: meta.worldId || null,
       source: meta.source || "ui", status: "running", completed: null, total: null,
       message: meta.message || "正在处理", startedAt: new Date().toISOString(), finishedAt: null, error: "",
     };
@@ -144,10 +144,11 @@ class ActivityCenter extends EventEmitter {
     this.append({ kind: "task", task }).catch(() => {});
     this.emitState();
   }
-  finish(id, status, error = "", code) {
+  finish(id, status, error = "", code, details) {
     const task = this.tasks.get(id);
     if (!task) return;
     task.status = status;
+    if (details) task.details = details;
     if (status === "success") {
       task.total = Number.isFinite(task.total) && task.total > 0 ? task.total : 1;
       task.completed = task.total;
@@ -157,14 +158,19 @@ class ActivityCenter extends EventEmitter {
     task.finishedAt = new Date().toISOString();
     task.message = status === "success" ? "已完成" : status === "cancelled" ? "已取消" : error || "执行失败";
     this.append({ kind: "task", task }).catch(() => {});
-    this.event({ method: task.method, level: status === "failed" ? (code === "WORLD_BUSY" ? "warning" : "error") : "info", message: task.message, projectId: task.projectId, operationId: id, source: task.source });
+    this.event({ method: task.method, level: status === "failed" ? (code === "WORLD_BUSY" ? "warning" : "error") : "info", message: task.message, projectId: task.projectId, operationId: id, source: task.source, details });
   }
   background(method, operation, meta = {}) {
     const task = this.start(method, meta);
     Promise.resolve().then(() => operation({
       task,
       update: patch => this.update(task.id, patch),
-    })).then(() => this.finish(task.id, "success"), error => this.finish(task.id, "failed", error.message || String(error), error.code));
+    })).then(result => this.finish(task.id, "success", "", undefined,
+      result?.results ? { results: result.results } : undefined), error => {
+      const { code, worldId, blockingPid, blockingSessionId, blockingWorldId, results } = error;
+      this.finish(task.id, "failed", error.message || String(error), code,
+        { code, worldId: worldId || meta.worldId, blockingPid, blockingSessionId, blockingWorldId, results });
+    });
     return { operationId: task.id };
   }
   snapshot({ projectId = "", level = "all" } = {}) {

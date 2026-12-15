@@ -33,6 +33,16 @@ export function ActivityPage({ projects = [] }) {
   const cards = rows => <div className="activity-task-grid">{rows.map(task => <article className={`activity-task ${task.status}`} key={task.id}>
     <div className="activity-task-head"><strong>{task.title}</strong><span>{statusLabels[task.status] || task.status}</span></div>
     <p>{task.message}</p>
+    {task.details?.worldId && <small>目标存档 {task.details.worldId}
+      {task.details.blockingWorldId && " · 占用存档 " + task.details.blockingWorldId}
+      {task.details.blockingSessionId && " · 会话 " + task.details.blockingSessionId}</small>}
+    {task.details?.results?.length > 0 && <details>
+      <summary>逐项结果（{task.details.results.length}）</summary>
+      <div style={{maxHeight:200,overflow:"auto",overflowWrap:"anywhere"}}>
+        {task.details.results.map(row => <p key={row.worldId}>{row.worldId} · {row.status==="deleted" ? "已删除" :
+          row.status==="blocked" ? "占用" : "失败"} {row.message}</p>)}
+      </div>
+    </details>}
     {Number.isFinite(task.total) && task.total > 0 ? <progress max={task.total} value={Math.min(task.total, Math.max(0, task.completed || 0))} aria-label={`${statusLabels[task.status] || task.status}进度`} /> : task.status === "running" ? <div className="activity-indeterminate" aria-label="进行中" /> : <div className="activity-progress-static" aria-label="无可量化进度" />}
     <small>{task.projectId ? projects.find(p => p.id === task.projectId)?.name || task.projectId : "工具箱"} · {new Date(task.startedAt).toLocaleString()}</small>
   </article>)}</div>;

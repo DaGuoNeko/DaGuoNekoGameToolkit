@@ -10,15 +10,24 @@ function groupMods(packs) {
   const list = Array.isArray(packs) ? packs : [];
   const used = new Set();
   const resources = list.filter(pack => pack.kind === "resource");
-  const byStem = new Map();
-  const byName = new Map();
-  for (const pack of resources) {
-    const folder = stem(pack);
-    const named = String(pack.name || "").trim().toLowerCase();
-    if (!byStem.has(folder)) byStem.set(folder, []);
-    byStem.get(folder).push(pack);
-    if (!byName.has(named)) byName.set(named, []);
-    byName.get(named).push(pack);
+  const behaviors = list.filter(pack => pack.kind === "behavior");
+  const matches = new Map();
+  // 先按目录、再按显示名做双向唯一匹配，冲突时保留独立包供用户判断。
+  for (const key of [stem, item => String(item.name || "").trim().toLowerCase()]) {
+    const candidates = new Map();
+    for (const pack of list) {
+      if (used.has(pack) || matches.has(pack) || !["behavior","resource"].includes(pack.kind)) continue;
+      const name = key(pack);
+      if (!name) continue;
+      const id = JSON.stringify([pack.sourceId || "",name]);
+      if (!candidates.has(id)) candidates.set(id, {behavior:[],resource:[]});
+      candidates.get(id)[pack.kind].push(pack);
+    }
+    for (const {behavior,resource} of candidates.values()) {
+      if (behavior.length !== 1 || resource.length !== 1) continue;
+      matches.set(behavior[0],resource[0]);
+      used.add(resource[0]);
+    }
   }
   const mods = [];
   const push = (name, behavior, resource) => {
@@ -30,13 +39,8 @@ function groupMods(packs) {
       packIds: halves.map(pack => pack.packId).filter(Boolean),
     });
   };
-  for (const pack of list.filter(item => item.kind === "behavior")) {
-    let match = (byStem.get(stem(pack)) || []).find(item => !used.has(item));
-    if (!match) {
-      const named = (byName.get(String(pack.name || "").trim().toLowerCase()) || []).filter(item => !used.has(item));
-      if (named.length === 1) match = named[0];
-    }
-    if (match) used.add(match);
+  for (const pack of behaviors) {
+    const match = matches.get(pack);
     push(pack.name || match?.name, pack, match);
   }
   for (const pack of resources) if (!used.has(pack)) push(pack.name, null, pack);

@@ -17,7 +17,7 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
-import { listPackage } from "@electron/asar";
+import { extractFile, listPackage } from "@electron/asar";
 const exec = promisify(execFile);
 const root = path.resolve("release");
 await mkdir(root, { recursive: true });
@@ -188,9 +188,8 @@ for (const directory of outputs) {
     if (file.endsWith(".pak") && !["zh-CN.pak", "en-US.pak"].includes(file))
       await unlink(path.join(directory, "locales", file));
   console.log(directory);
-  const appEntries = listPackage(
-    path.join(directory, "resources/app.asar"),
-  ).map((file) => file.replaceAll("\\", "/"));
+  const asar = path.join(directory, "resources/app.asar");
+  const appEntries = listPackage(asar).map((file) => file.replaceAll("\\", "/"));
   if (
     appEntries.length !== applicationFiles.size ||
     appEntries.some((file) => !applicationFiles.has(file))
@@ -208,6 +207,7 @@ for (const directory of outputs) {
         version: manifest.version,
         sourceCommit,
         sourceDirty,
+        buildId: createHash("sha256").update(extractFile(asar, "dist/main.cjs")).digest("hex"),
         platform: "win32",
         arch: "x64",
         packagedAt: new Date().toISOString(),

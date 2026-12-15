@@ -1,5 +1,7 @@
 # AI 自动化接口
 
+模型与动画删除须传入当前文件的 `revision`。用 `list_models` 核对整个几何文件的 `geometryCount`，用 `read_animation` 核对 `animationCount`。模型删除保留草稿的其他内容，最后一条动画删除会移除整个动画文件。成功回执提供备份路径。动画和控制器效果图回执中的 `cues` 提供附近的事件提示，预览不会执行指令。
+
 [使用指南](使用指南.md) · [架构说明](架构说明.md) · [开发指南](开发指南.md)
 
 工具箱对外使用 MCP stdio；Node 批量脚本使用同一 MCP SDK。两者经过同一会话路由、参数校验和业务服务。内部回环 HTTP、Electron IPC 和 Host Bridge 不作为绕过校验的公共接口。设置页可复制连接配置。
@@ -9,6 +11,8 @@
 离线数据先调用 `scan_world_data(worldId, requestId, scope)`，scope 可为 all/gameplay/world/entities，默认 all；最长可能占用 120 秒，客户端应设置对应调用超时。结果返回摘要、模组条件 capabilities、可用分类 availableKinds、可选 ExtraData 状态与 requestId。随后用 `read_world_data` 分页（limit 最多 100）：view=objects 查询对象，指定 id 返回业务摘要，includeData 返回原始数据；view=relations 可按 id、direction=both/incoming/outgoing 和 status 查询引用；view=fields 配合 id、field（JSON Pointer，空字符串为根）逐层分页读取原始字段及类型，单值预览最多 8192 字符。`world_data_scan_state` 可查询或取消明确 requestId，`compare_world_data(left,right)` 使用两份已完成快照；最近四份之外的快照需重扫，扫描 ID 不可复用。MCP 不接受任意未选择的外部路径；外部查看与文件导出使用 UI。比较和关系是静态结果，partial、未找到或无法判断不得表述为游戏运行失败；模组配置已启用也不等于运行时已加载。
 
 当前工具目录以安装实例 `tools/list` 为准，包含客户端控制、配置/存档、固定拍摄、运行时地形探针、架构导入，以及模组内容、模型和 NPC 皮肤接口。更新源码后需要构建并重新启动对应工具箱实例，已有发行程序不会自动获得接口。按领域理解工具即可，不要依赖工具总数。
+
+通过 `preview_world_launch.engineCapabilities` 查看单项准入。启动后 `client_readiness.engine` 分开报告当前构建的准入和运行时观测结果，后者包括调试连接、玩家、世界、窗口、隔离和本机入房阶段。未知构建的本机自动入房只能尝试，调试可用不会赋予独立主机或来宾权限。
 
 `preview_world_launch` 可在不启动游戏的情况下检查存档的有效版本、版本来源、预计主机模式及阻塞原因。`toolbox_status.pendingStarts` 返回本工具箱的排队与准备状态。实际启动仍会核对资源、存档占用和配置，写操作继续显式绑定目标实例及会话。
 
@@ -20,13 +24,13 @@
 | 配置 | `list_projects`、`read_project`、`create_project`、`update_project` | project 表示当前启动配置；修改白名单字段并保留 JSONC 与未知字段 |
 | 全局设置 | `read_settings`、`update_settings` | revision 防止覆盖过期读数；当前 MCP 不允许关闭自身连接开关 |
 | 游戏选项 | `read_game_options`、`update_game_options` | 修改下次启动覆盖模板；数值采用 options.txt 的字符串形式 |
-| 存档 | `inspect_world_source`、`import_world`、`clone_world` | 检查来源、复制/原目录导入、复制已登记存档；沿用运行冲突、路径、ZIP 和备份保护 |
-| 预检 | `validate_world_assets` | 启动前扫描 PNG 结构、空资源路径、JSON/JSONC 资源引用和缺失目标 |
+| 存档 | `inspect_world_source`、`import_world`、`clone_world`、`recycle_world`、`restore_world`、`purge_world` | 检查来源、复制/原目录导入、复制已登记存档；沿用运行冲突、路径、ZIP 和备份保护 |
+| 预检 | `validate_world_assets` | 按绑定配置扫描有效加载包，返回文件、引用、问题与摘要 |
 | 离线世界数据 | `scan_world_data`、`read_world_data`、`world_data_scan_state`、`compare_world_data` | 仅已登记存档；不启动游戏、不写数据库；显式 requestId、有界快照、覆盖与分页 |
 | 固定拍摄 | `capture_scene` | 结构化参数、能力检查、区块等待、参数回读和截图前后核对；HUD 回读暂不支持 |
-| 地形探针 | `probe_dimension_runtime`、`probe_build_height` | 读取实体所在维度的实际高度边界和候选 Y 方块；高度写入只允许 isolated 会话，写前保存、回读并恢复 |
-| 架构导入 | `terrain_prepare`、`terrain_capture_source`、`terrain_preview`、`terrain_apply`、`terrain_rollback`、`terrain_status` | 复用 UI 的来源副本、维度边界、预览、覆盖/保留、空气策略、备份、写入和撤销状态机；支持 `externalDataRoot` |
-| 模组内容与模型 | `list_content`、`read_content`、`list_models`、`read_geometry`、`save_geometry`、`create_model`、`delete_model`、`list_textures`、`read_texture`、`save_texture`、`create_texture`、`list_animations`、`list_controllers`、`read_controller`、`save_controller`、`create_controller`、`read_animation`、`save_animation`、`create_animation`、`delete_animation`、`rename_animation`、`duplicate_animation`、`save_manifest` | 只访问已登记模组、指定存档或工具箱模型草稿；内容扫描不含贴图预览；控制器保存需要 revision |
+| 地形探针 | `probe_dimension_runtime`、`probe_build_height` | 读取实体所在维度的实际高度边界和候选 Y 方块；高度试写只允许明确登记的测试副本及其独立主机，逐项核验回读和恢复 |
+| 架构导入 | `terrain_prepare`、`terrain_start_source`、`terrain_capture_source`、`terrain_source_done`、`terrain_start_target`、`terrain_preview`、`terrain_apply`、`terrain_rollback`、`terrain_verify_target`、`terrain_status` | 复用 UI 的来源副本、维度边界、预览、覆盖/保留、空气策略、备份、写入和撤销状态机；支持 `externalDataRoot` |
+| 模组内容与模型 | `list_content`、`read_content`、`list_models`、`import_bbmodel`、`export_bbmodel`、`read_geometry`、`save_geometry`、`create_model`、`delete_model`、`list_textures`、`read_texture`、`save_texture`、`create_texture`、`list_animations`、`list_controllers`、`read_controller`、`save_controller`、`create_controller`、`read_animation`、`save_animation`、`create_animation`、`delete_animation`、`rename_animation`、`duplicate_animation`、`save_manifest` | 只访问已登记模组、指定存档或工具箱模型草稿；内容扫描不含贴图预览；模型、动画、控制器和贴图保存需要 revision |
 | NPC 皮肤 | `list_skins`、`list_skin_targets`、`read_skin`、`create_skin`、`update_skin`、`remove_skin` | 只改工具箱皮肤草稿；可新建空白皮肤或替换 PNG。ZIP 和 `.bbmodel` 导入导出仍只在界面完成 |
 
 模组内容、模型和 NPC 皮肤调用与界面相同的服务。`read_content` 用 `view=entries` 或 `view=files` 分页，`limit` 最多 100。几何、贴图和动画的路径必须来自这些列表或 `list_models`。贴图和皮肤图片以 MCP image 返回；保存贴图时提交 `data:image/png;base64,` 加图片数据，并带上 `revision`。新建模型只写入工具箱草稿目录。写入需要 `confirmed=true`，同一次重试复用 `requestId`。结果过大时明确拒绝。
@@ -37,7 +41,7 @@
 
 | 工具 | 参数与用途 |
 |---|---|
-| `capture_skin_preview` | `id` 指定已保存皮肤，生成实际 PNG 贴到人型或自定义 NPC 几何体后的静止姿势 |
+| `capture_skin_preview` | `id` 指定已保存皮肤。已收录的自定义 NPC 可选 `textureSlot` 对照槽位，也可用 `animation` 和 `time` 预览动作 |
 | `capture_model_preview` | `path`、`identifier` 指定几何；可选 `texturePath` 指定默认贴图，自动读取面绑定贴图；`displaySlot` 可预览显示槽位 |
 | `capture_texture_preview` | `path` 指定 PNG；同时传 `modelPath`、`identifier` 可叠加立方体及网格 UV 轮廓 |
 | `capture_animation_preview` | 模型参数加 `animationPath`、`animationId`、`time`，生成指定时间的骨骼姿势 |
@@ -58,24 +62,41 @@
 
 `game_ready` 是原有调试桥状态。`client_readiness.ready` 额外要求原生窗口观察成功、无断言、客户端返回有效玩家/位置/世界以及已确认的游戏 HUD 界面；未知 UI、加载界面或探针错误均不判为就绪。窗口最小化与渲染状态单独返回：可执行游戏逻辑不等于能够截图，更不等于所有地图资源或业务初始化已完成。
 
-`validate_world_assets(worldId)` 可以在启动前独立执行；`launch_world` 也会自动执行相同预检。默认 `assetPreflight:"strict"` 遇到预检问题停止；使用者已经核验且明确要求尝试启动时，可传 `assetPreflight:"report", confirmed:true`，返回预检摘要后继续，保留存档锁、进程归属和路径保护。预检范围是存档内的包目录，不包含配置指向的外部模组；PNG 检查结构与 CRC，不进行完整像素解码。引用检查可能无法解析原版、跨包或动态别名。静态预检不能判断游戏警告是否致命；结果保留以便后续排查。
+`client_logs` 默认读取脚本日志，指定 `channel:"game"` 可读原版日志、采集阶段、错误和重试状态。两类日志都按会话查询，不能把尚未采集到内容理解为游戏没有报错。
+
+用 `validate_world_assets(worldId)` 或存档工作区的「资源诊断」检查默认启动将启用的内置包及外部模组。PNG 检查包含结构、CRC、解压长度和扫描行，超过 64 MiB 解压预算会提示未完整验证。原版别名、UI 空占位与确认缺失的文件分级展示。快速测试使用当次选择的模组，可能与默认配置不同。严格启动失败时先核对报告，再用新的 `requestId` 和 `assetPreflight:"report"`、`confirmed:true`、`assetDigest` 尝试。摘要必须是刚才返回的 `digest`，资源变化后需要重新检查。目录无法安全访问、存档占用和引擎限制仍会阻止启动。
+
+存档管理采用单目标操作。先用 `list_worlds` 核对 ID、名称、是否原目录和回收状态。传入当前 `instanceId`、`worldId`、独立 `requestId` 和 `confirmed:true` 调用 `recycle_world` 或 `restore_world`。永久删除仅限回收站，`purge_world` 还必须传入完全匹配的 `name`。原目录模式只移除登记及已核验的挂载入口。独立副本会实际删除数据。
+
+`import_bbmodel` 接收内嵌工程对象 `project`，需实例、请求 ID 和明确确认，创建独立草稿。大于 MCP 请求上限的工程使用桌面文件导入。`export_bbmodel` 按 `read_geometry` 的路径、标识符与版本导出已保存工程，支持可选默认贴图路径，结果在 `project` 字段。桌面导出仍可带未保存草稿。
 
 ## 地形与维度自动化
 
 `probe_dimension_runtime` 绑定指定客户端的当前玩家和 generation，使用玩家实体所在维度创建 `ChunkSource`，返回当前/目标维度、玩家坐标、chunk 坐标、`GetChunkMinPos`、`GetChunkMaxPos` 和候选 Y 的方块读取。传入 `dimension` 时必须同时传 `confirmed:true`；工具尝试跨维度后会恢复原维度和位置，恢复失败会明确返回错误。它不会猜测主世界边界，也不会把 JSON 或显示版本当成实际高度。
 
-`probe_build_height` 只允许 `storageMode="isolated"` 的客户端，必须 `confirmed:true`。它在玩家所在位置测试候选 Y：先读取原方块和方块实体，写入临时石块，回读，再恢复每个原状态，返回 `before`、`write`、`readback`、`restored`。共享存档、原目录模式、无法确认玩家维度或恢复结果时均拒绝，不把“请求已发送”当作测试通过。
+使用 `probe_build_height` 前，确认 `toolbox_status.capabilities.terrainAutomation.buildHeightProbe` 为 `isolated_test_copy_only`。旧版 `isolated_only` 只判断运行环境，可能写到真实存档，不能用于试写。
 
-架构导入按以下顺序调用：
+1. 对停止的来源执行 `clone_world` 并明确传入 `testCopy:true`。新卡片标明「测试副本」，`list_worlds.testCopyOf` 指向来源 ID。旧卡片、普通克隆、原目录和再次普通复制的副本均无此权限。
+2. `launch_world` 启动新副本。核对 `list_clients` 的主机、`storageMode="isolated"` 及 `sessionId/generation`。提交 `probe_build_height` 时必须传新副本的 `worldId`、当前 `instanceId`、会话与代次、独立 `requestId`、`confirmed:true`、当前 `dimension` 和 1 至 16 个互异整数 `candidateY`。启动目录、登记的目录身份和游戏实际加载路径必须一致。
+3. 探针先读取玩家 X/Z 上所有候选高度，方块实体、流体或无法确认状态会中止整批试写。通常写入石头，原来是石头时改用玻璃。试写或回读出错即停止后续写入，逐个恢复并核对每个尝试过的位置。
+4. 依次查看 `before`、`write`、`readback`、`restored`。只有顶层 `ok:true` 代表本次试写与恢复均通过。失败时 MCP 返回错误，保留已有记录。遇到 `restoreError`、超时或断线，请先核查测试副本，勿自动重试。
 
-1. `terrain_prepare`：准备 Java、基岩或旧版 Alpha `.schematic` 来源副本。Java 和 `kind: "schematic"` 需要指定 Chunker CLI JAR；建筑模板的来源坐标从 `0,0,0` 开始，维度为 0。可选 `externalDataRoot` 将任务、运行快照、备份和游戏日志放入用户指定的独立目录。
-2. `terrain_capture_source`：指定 `sourceDimension` 与源坐标，读取来源方块快照。
-3. `terrain_preview`：指定 `targetDimension`，使用目标坐标或 `offset`（例如 `[0,-94,0]`），选择 `overwrite`/`keep` 和 `includeAir`；只生成预览与写入计划。
-4. `terrain_apply`：传入当前 `previewId` 和 `confirmed:true` 执行写入；目标会话、玩家、维度或预览身份变化会拒绝。
-5. `terrain_rollback`：写入结果不确定或完成后，按备份和写前快照撤销；不自动重放。
-6. `terrain_status`：读取阶段、进度、计数、备份和外部任务目录。
+地形导入前确认 `toolbox_status.capabilities.terrainAutomation.taskSessionControl`。每次操作都绑定当前 `instanceId`。除查询外还需 `confirmed:true` 和独立 `requestId`，同一请求重试复用原 ID。准备后用返回的 `id` 作为 `taskId`。每次操作返回时可能仍在后台运行，轮询 `terrain_status`，等 `busy:false` 且阶段符合预期再继续。遇到 `interrupted` 先核查错误和备份，不自动重放。
 
-每个写操作都要提供新的 `requestId`；同一请求超时重试必须复用原 ID。`externalDataRoot` 必须是绝对目录，不能位于工具箱数据目录、程序目录或存档目录内；任务不会把临时文件写入默认 MCP 数据目录。
+1. `terrain_prepare` 准备来源副本，等待 `prepared`。Java 和旧版 Alpha `.schematic` 需要 Chunker CLI JAR，模板从坐标 `0,0,0` 和维度 0 开始。
+2. `terrain_start_source` 启动来源，等待 `source-running`。用 `sourceSessionId` 在 `list_clients`、`wait_client_ready` 核实来源会话及代次。
+3. `terrain_capture_source` 带来源 `sessionId/generation`、`sourceDimension` 和源坐标采集，等待 `source-ready`。
+4. `terrain_source_done` 带来源 `sessionId/generation` 退出来源，等待 `source-saved`。
+5. `terrain_start_target` 备份并启动目标，等待 `target-running`。按 `targetSessionId` 重新获取目标 `sessionId/generation` 并等待就绪。以下三步均需传目标会话及代次。
+6. `terrain_preview` 指定 `targetDimension`、目标坐标或 `offset`、`overwrite` 或 `keep` 和 `includeAir`，等待 `preview-ready` 并核对 `plan.counts`。
+7. `terrain_apply` 将本次 `plan.id` 作为 `previewId`，完成阶段为 `done`。切换会话、玩家或维度后需重新预览。
+8. 需要撤销时，核实目标和进度后调用 `terrain_rollback`，按写入前快照逆序恢复，等待 `undone`。
+
+写入和撤销的完成回执表示本次会话内已回读，游戏保存可能仍在后台进行。请在游戏内正常保存退出，避免立即强制结束进程。重新调用 `terrain_start_target` 并确认新的会话和 generation，再用 `terrain_verify_target` 核对变更位置。等待 `busy:false`，检查 `verification.ok`、`checked`、`mismatched` 和 `examples`，差异不会触发自动重写。含水状态等受游戏接口限制的结果仍需检查。
+
+可选 `externalDataRoot` 使用独立绝对目录，不能放在工具箱数据、程序或存档目录内，也不能与来源或目标重叠。来源副本需要支持独立主机的构建。任务、备份、运行快照及脚本和游戏日志保存在外部目录，目标仍写回原登记存档。重连时带上同一目录和任务 ID。查询其他目录的任务不会切换当前任务。
+
+模型和动画的旧调用需要先用 `read_geometry` 或 `read_animation` 取得整份文件的 `revision`，保存时原样传给 `save_geometry` 或 `save_animation`。连续编辑用上次保存返回的新版本。遇到文件变化先重新读取并合并编辑，不要只取新版本号覆盖原文件。
 
 断言读取先运行独立 Windows 探针，避免模态断言期间向阻塞的游戏线程发 Python 请求。探针检查 PID、父 PID、EXE、进程创建时间和窗口归属。`client_readiness.interactionState="blocked_by_assertion"` 表示当前被警告弹窗阻塞；不会据弹窗文本直接断定致命。
 
@@ -87,7 +108,7 @@ occurrenceCount 按会话、连接代次和进程身份统计；同一弹窗反�
 
 截图通过 Windows Graphics Capture 按已核验的游戏窗口句柄创建捕获项，读取 BGRA 原始像素后只裁掉边框；不通过视频缩放通道，也不使用桌面截图替代目标窗口。窗口被遮挡时仍可捕获，遮挡观察单独返回 yes/no/unknown。系统不支持捕获、窗口不存在、最小化、尺寸不符、进程/窗口在捕获期间变化及纯色帧均明确失败。需要 Windows 的 Graphics Capture 与 D3D11 支持；辅助组件由构建脚本使用系统 .NET/WinRT 元数据编译。
 
-`frameTimestamp` 来自捕获帧的 SystemRelativeTime，`frameTimestampClock:"qpc_100ns"` 表示单调时钟的 100ns 单位，不能当作 UTC 时间；`capturedAt` 才是工具箱观察的 UTC 时间。捕获帧时间戳不证明游戏渲染在推进，因此仍返回 `freshness:"unknown"`。`sameAsPrevious` 仅比较图片字节：相同画面可能静止，也可能是旧帧；`requireChanged:true` 要求已有基准且本次图片发生变化，不能据此证明所有画面都实时渲染。
+同一会话、代次和进程下，首次有效帧缺少时间基准，后续可比帧必须严格前进。`newer_than_previous` 只表示捕获时间更晚，像素是否相同另看 `sameAsPrevious`。`frameTimestamp` 来自捕获帧的 SystemRelativeTime，`frameTimestampClock:"qpc_100ns"` 表示单调时钟的 100ns 单位，不能当作 UTC 时间；`capturedAt` 才是工具箱观察的 UTC 时间。时间戳只能比较捕获顺序，不能证明游戏渲染在推进。`sameAsPrevious` 仅比较图片字节：相同画面可能静止，也可能是旧帧；`requireChanged:true` 要求已有基准且本次图片发生变化，不能据此证明所有画面都实时渲染。
 
 ## 导入与副本
 

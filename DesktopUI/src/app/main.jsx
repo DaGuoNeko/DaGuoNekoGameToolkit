@@ -384,22 +384,35 @@ function App() {
       setBusy("");
     }
   }
+  function confirmAssetRisk(error, retry) {
+    const prefix = "WORLD_ASSET_PREFLIGHT_FAILED：";
+    if (!error.message.includes(prefix)) return false;
+    let assets;
+    try { assets = JSON.parse(error.message.slice(error.message.indexOf(prefix) + prefix.length)); }
+    catch { return false; }
+    const names = { invalid_png:"图片损坏", invalid_json:"JSON 无效", empty_resource_path:"空路径",
+      missing_resource_reference:"缺少引用", atlas_frame_out_of_bounds:"图集帧越界" };
+    setConfirm({
+      title: "仍要尝试启动此存档？",
+      detail: <span style={{display:"block", maxHeight:"45vh", overflow:"auto", overflowWrap:"anywhere"}}>
+        本次启用的资源有 {assets.errorCount} 项错误、{assets.warningCount} 项提示。继续启动可能出现贴图或界面异常，存档锁和版本检查仍会执行。
+        <strong style={{display:"block",margin:"12px 0 6px"}}>{Object.entries(assets.counts).map(([key,count]) => (names[key] || key) + " " + count).join(" · ")}</strong>
+        {assets.errors.map((e,i) => <span style={{display:"block"}} key={i}>{names[e.type] || e.type} · {e.pack}/{e.file} {e.error}</span>)}
+        {assets.errorCount > assets.errors.length && <span>仅显示前 {assets.errors.length} 项。</span>}
+      </span>,
+      action: () => retry({assetPreflight:"report", confirmed:true, assetDigest:assets.digest}),
+    });
+    return true;
+  }
   async function startTarget(profileId, worldId = null) {
-    const action = async (reportOnly = false) => {
+    const action = async (confirmation = {}) => {
       try {
         if (gameOptionsDirty) await saveGameOptionsDraft();
         if (snapshot?.project.id === profileId && dirty) await saveConfig();
-        receive(await api("launch.start", { profileId, worldId, ...(reportOnly ? { assetPreflight: "report", confirmed: true } : {}) }));
+        receive(await api("launch.start", { profileId, worldId, ...confirmation }));
         go(worldId ? "launch" : "logs");
       } catch (error) {
-        if (!reportOnly && error.message.includes("WORLD_ASSET_PREFLIGHT_FAILED：")) {
-          const assets = JSON.parse(error.message.split("WORLD_ASSET_PREFLIGHT_FAILED：")[1]);
-          setConfirm({
-            title: "仍要尝试启动此存档？",
-            detail: `资源预检发现 ${assets.errors.length} 项问题。继续会记录问题并尝试启动，存档锁和版本检查仍会执行。`,
-            action: () => action(true),
-          });
-        } else report(error);
+        if (!confirmAssetRisk(error, action)) report(error);
       }
     };
     if ((snapshot?.project.id === profileId && dirty) || gameOptionsDirty)
@@ -415,6 +428,8 @@ function App() {
     try {
       receive(await api("launch.quick", args));
       go("launch");
+    } catch (error) {
+      if (!confirmAssetRisk(error, next => startQuick({...args,...next}))) throw error;
     } finally {
       setBusy("");
     }

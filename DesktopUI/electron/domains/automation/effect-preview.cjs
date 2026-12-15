@@ -27,6 +27,15 @@ async function captureEffect(name, args, services, render) {
     };
     const read = await snapshot(), revision = sha(JSON.stringify(read));
     Object.assign(payload, read);
+    if (args.animation || args.textureSlot || args.time !== undefined) {
+      const target = services.skins.targets().find(item => item.identifier === read.skin.targetIdentifier);
+      if (!target || target.human || !target.hasGeometry) throw Error("目标没有可用的 NPC 几何体");
+      if (args.animation && !target.animations.some(item => item.name === args.animation)) throw Error("目标没有这个动作");
+      if (args.time !== undefined && !args.animation) throw Error("指定时间时请选择动作");
+      if (args.textureSlot && !target.slots.includes(args.textureSlot)) throw Error("目标没有这个贴图槽位");
+      payload.animationName = args.animation;
+      payload.textureSlot = args.textureSlot || read.skin.textureSlot;
+    }
     Object.assign(metadata, { id: args.id, targetIdentifier: read.skin.targetIdentifier, textureSlot: read.skin.textureSlot, revision });
     verify = async () => { if (sha(JSON.stringify(await snapshot())) !== revision) throw Error("皮肤已变化，请重新截取效果图"); };
   } else {

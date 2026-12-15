@@ -216,6 +216,19 @@ test("CDP propagates native exceptions and cancellation rejects outstanding requ
   c.close();
   await assert.rejects(b, /关闭/);
 });
+test("local join releases the menu before the world takes over and never sends twice",async()=>{
+  const calls=[];
+  const transport=new OreJoin("unused",{call:async(_,worker,pid,mode)=>{calls.push(mode);}});
+  const context={setup:true,attempted:true,releaseAfterDispatch:true,worker:{session:{running:true}},pid:10,
+    deadline:Date.now()+10000,script:{send:id=>"send "+id,cleanup:"cleanup",read:"read"},
+    release:async()=>{},cdp:{evaluate:async value=>{calls.push(value);return true;},close:()=>calls.push("closed")}};
+  await transport.dispatch(context,{id:"one"});
+  await transport.status(context);
+  await transport.close(context);
+  await assert.rejects(transport.dispatch(context,{id:"one"}),/已经发送/);
+  assert.deepEqual(calls,["send one","cleanup","closed","seal"]);
+});
+
 test("an uncertain facet setup is never retried and native cleanup seals the private port", async () => {
   let connections = 0,
     initializations = 0,

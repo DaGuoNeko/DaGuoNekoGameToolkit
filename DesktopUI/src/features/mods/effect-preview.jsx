@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import { SkinViewer } from "skinview3d";
-import { buildModel, applyClip, npcModelFor, boxFaces, faceRect } from "../skins/npc-model-view.jsx";
-import { controllerClip, controllerPose } from "./model-controller-blend.cjs";
+import { buildModel, applyClip, npcModelFor, npcSlotTexture, npcClipsFor, boxFaces, faceRect } from "../skins/npc-model-view.jsx";
+import { controllerClip, controllerPose, cueWindow } from "./model-controller-blend.cjs";
 import { clipTime, sampleTrack } from "../skins/npc-clip.cjs";
 import { createViewCamera, frameViewCamera } from "./model-camera.js";
 import { advanceControllerSession, inspectControllerTransitions } from "../../../shared/animation-controller-runtime.cjs";
@@ -69,7 +69,11 @@ function sampled(clip, seconds, queries) {
 }
 
 function poseFor(input) {
-  if (input.kind === "animation") return { clip: sampled(controllerClip(input.animation), input.time, input.queries), details: { poseTime: input.time, ignoredEffects: ["sound_effects", "particle_effects", "timeline"].filter(key => input.animation[key]) } };
+  if (input.kind === "animation") {
+    const clip = controllerClip(input.animation);
+    return { clip:sampled(clip,input.time,input.queries), details:{poseTime:input.time, cues:cueWindow(clip,input.time),
+      ignoredEffects:["sound_effects","particle_effects","timeline"].filter(key=>input.animation[key])} };
+  }
   if (input.kind !== "controller") return { clip: null, details: {} };
   const controller = input.controllers[input.controllerId];
   const state = input.state || controller.initial_state || (controller.states.default ? "default" : Object.keys(controller.states)[0]);
@@ -82,7 +86,7 @@ function poseFor(input) {
   const pose = controllerPose(controller, current.state, clips, current.time, current.transition, input.queries);
   const ignoredEffects = Object.entries(input.animations).flatMap(([id, animation]) => ["sound_effects", "particle_effects", "timeline"].filter(key => animation[key]).map(key => id + ":" + key));
   return { clip: pose.clip, details: { initialState: state, state: current.state, stateTime: current.time,
-    weights: pose.weights, transition: pose.transition, trace: current.trace, ignoredEffects,
+    weights: pose.weights, transition: pose.transition, trace: current.trace, cues:pose.cues, ignoredEffects,
     conditions: inspectControllerTransitions(input.controllers, input.controllerId, current, input.queries), simulation: true } };
 }
 
@@ -171,7 +175,10 @@ async function renderModel(input) {
     scene.add(new THREE.AmbientLight(0xffffff, 0.85));
     const sun = new THREE.DirectionalLight(0xffffff, 1.1); sun.position.set(3, 5, 4); scene.add(sun);
     built = buildModel(model); scene.add(built.root);
-    const sources = input.kind === "skin" ? { "": input.image } : input.textures;
+    const alternate = input.kind === "skin" && input.textureSlot && input.textureSlot !== input.skin.textureSlot;
+    const image = alternate ? npcSlotTexture(input.skin.targetIdentifier,input.textureSlot) : input.image;
+    if (alternate && !image) throw Error("目标槽位缺少内置贴图");
+    const sources = input.kind === "skin" ? { "": image } : input.textures;
     const textures = {};
     const pixels = Object.values(sources).reduce((count, source) => { const size = pngInfo(source); return count + size.width * size.height; }, 0);
     if (pixels > 16 * 1024 * 1024) throw Error("效果图贴图总像素超过 1600 万");
@@ -195,10 +202,13 @@ async function renderModel(input) {
       built.root.position.set(...input.display.translation.map(value => value / 16));
       built.root.scale.set(...input.display.scale);
     }
-    const pose = poseFor(input); applyClip(built.groups, pose.clip, 0);
+    const pose = poseFor(input);
+    const motion = input.animationName && npcClipsFor(input.skin.targetIdentifier)?.clips.find(item=>item.name===input.animationName);
+    if (input.animationName && !motion) throw Error("无法读取该 NPC 动作");
+    applyClip(built.groups, motion || pose.clip, motion ? clipTime(motion,input.time) : 0);
     const views = renderViews(renderer, scene, built.root, input, baseBounds);
     return { dataUrl: renderer.domElement.toDataURL("image/png"), details: { ...pose.details, views, untexturedMaterials: untextured,
-      ...(input.kind === "skin" ? { textureSource: "saved-skin", mapping: "single-texture-geometry-preview", pose: "rest" } : {}) } };
+      ...(input.kind === "skin" ? { textureSource: alternate ? "builtin-slot" : "saved-skin", textureSlot:input.textureSlot || input.skin.textureSlot, mapping: "single-texture-geometry-preview", pose: input.animationName || "rest" } : {}) } };
   } finally {
     for (const texture of maps) texture.dispose();
     if (built) for (const mesh of built.meshes) { mesh.geometry.dispose(); for (const material of [].concat(mesh.material)) material.dispose(); }

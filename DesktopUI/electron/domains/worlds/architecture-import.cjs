@@ -7,7 +7,7 @@ const { readSchematic, writeSchematicWorld } = require("./schematic.cjs");
 const { copySnapshot, readData, writeData } = require("./terrain-storage.cjs");
 const model = require("../../../shared/terrain-model.cjs");
 const runtime = require("./terrain-runtime.cjs");
-const { AUTO_IMPORT_PROFILE } = require("../../../shared/world-import-model.cjs");
+const { overlappingPaths } = require("./world-path.cjs");
 const { WorldLibrary } = require("./worlds.cjs");
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 const uuid = value => typeof value === "string" && /^[a-f0-9-]{36}$/.test(value);
@@ -29,7 +29,6 @@ class ArchitectureImport {
     this.disposed = false;
     this.loading = null;
     this.queue = Promise.resolve();
-    this.externalWorlds = null;
   }
   call(method, args) {
     const operation = this.queue.catch(() => {}).then(() => this[method](args));
@@ -66,31 +65,45 @@ class ArchitectureImport {
     await atomicWrite(path.join(this.directory(), "task.json"), JSON.stringify(this.task, null, 2));
     return this.state();
   }
-  async externalRoot(value) {
+  async externalRoot(value, create = false) {
     if (typeof value !== "string" || !path.isAbsolute(value) || /[\0\r\n]/.test(value)) throw Error("externalDataRoot 必须是绝对路径");
     const root = path.resolve(value), lower = root.toLowerCase();
     if (this.protectedRoots.some(item => lower === item || lower.startsWith(item + path.sep))) throw Error("externalDataRoot 不能位于工具箱数据、程序或存档目录内");
-    await fs.mkdir(root, { recursive: true });
+    if (create) await fs.mkdir(root, { recursive: true });
     if ((await fs.realpath(root)).toLowerCase() !== lower) throw Error("externalDataRoot 不能是目录链接");
     return root;
   }
-  async openExternal(taskId, rootValue) {
+  async readExternal(taskId, rootValue) {
     const root = await this.externalRoot(rootValue);
-    const raw = await fs.readFile(path.join(root, "task.json"), "utf8");
-    const task = JSON.parse(raw);
-    if (!uuid(taskId) || task.id !== taskId || task.externalDataRoot?.toLowerCase() !== root.toLowerCase()) throw Error("外部地形任务身份无效");
-    this.task = task;
+    const task = JSON.parse(await fs.readFile(path.join(root, "task.json"), "utf8"));
+    if (task.version !== 2 || !uuid(taskId) || task.id !== taskId || task.externalDataRoot?.toLowerCase() !== root.toLowerCase())
+      throw Error("外部地形任务身份无效");
+    if (task.busy) {
+      task.busy = false;
+      task.stage = "interrupted";
+      task.error = "上次外部任务中断，已保留进度和备份，未自动重放";
+    }
     return task;
   }
-  externalLibrary() {
-    if (!this.task?.externalDataRoot) return this.worlds;
-    if (!this.externalWorlds) {
-      this.externalWorlds = new WorldLibrary(this.worlds.store, path.join(this.task.externalDataRoot, "world-library"), {
-        gameRunning: async () => false,
-        appDataOverride: path.join(this.task.externalDataRoot, "game-data"),
-      });
+  async status(args) {
+    await this.load();
+    if (args.taskId === this.task?.id) {
+      if (args.externalDataRoot && (await this.externalRoot(args.externalDataRoot)).toLowerCase() !== this.task.externalDataRoot?.toLowerCase())
+        throw Error("外部地形任务目录不匹配");
+      return this.state();
     }
-    return this.externalWorlds;
+    if (!args.externalDataRoot) throw Error("地形任务不存在或已变化");
+    const task = await this.readExternal(args.taskId, args.externalDataRoot);
+    return { ...task, directory: path.join(task.externalDataRoot, task.id) };
+  }
+  sourceLibrary() {
+    const root = this.task.externalDataRoot;
+    if (!root) return this.worlds;
+    // 外部库仅保存来源副本，沿用主库的占用检测及数据库锁。
+    const { store, gameRunning, mutationGuard, reserveWorld } = this.worlds;
+    return new WorldLibrary(store, path.join(root, "world-library"), {
+      gameRunning, mutationGuard, reserveWorld, appDataOverride: path.join(root, "game-data"),
+    });
   }
   async state() {
     if (!this.task) await this.load();
@@ -98,10 +111,17 @@ class ArchitectureImport {
   }
   async require(args = {}, stages) {
     await this.load();
-    if (!this.task && args.externalDataRoot) await this.openExternal(args.taskId, args.externalDataRoot);
     if (this.job && !this.task?.busy) await this.job;
     if (this.disposed || this.job) throw Error("地形任务正在运行或工具箱正在退出");
+    if (args.taskId !== this.task?.id && args.externalDataRoot) {
+      this.checkSwitch();
+      this.task = await this.readExternal(args.taskId, args.externalDataRoot);
+    }
     if (!this.task || args.taskId !== this.task.id) throw Error("地形任务已变化，请重新打开");
+    if (this.task.externalDataRoot || args.externalDataRoot) {
+      const root = await this.externalRoot(args.externalDataRoot || this.task.externalDataRoot);
+      if (root.toLowerCase() !== this.task.externalDataRoot?.toLowerCase()) throw Error("外部地形任务目录不匹配");
+    }
     if (stages && !stages.includes(this.task.stage)) throw Error("当前步骤不可执行此操作");
     return this.task;
   }
@@ -137,11 +157,17 @@ class ArchitectureImport {
     this.job.catch(() => {});
     return this.state();
   }
-  async prepare(input) {
-    await this.load();
+  checkSwitch() {
     if (this.job || this.disposed) throw Error("请先停止当前地形任务");
     if (this.task?.attempted && !["done", "undone"].includes(this.task.stage))
       throw Error("已有未完成写入，请先撤销或从备份恢复，不能覆盖撤销记录");
+    if (this.task && this.sessions.workers.some(w => w.session?.running &&
+        [this.task.sourceSessionId, this.task.targetSessionId].includes(w.session.id)))
+      throw Error("请先保存并停止上次地形任务的会话");
+  }
+  async prepare(input) {
+    await this.load();
+    this.checkSwitch();
     if (!["java", "bedrock", "schematic"].includes(input.kind)) throw Error("来源类型无效");
     const name = String(input.name || "地形导入").trim();
     if (!name || name.length > 60 || /[\x00-\x1f]/.test(name)) throw Error("任务名称无效");
@@ -158,7 +184,10 @@ class ArchitectureImport {
       if (schematic.height > 256 || schematic.extended || !schematic.solid)
         throw Error("模板必须包含方块，高度不超过 256 格，且使用标准数字方块 ID");
     }
-    const externalDataRoot = input.externalDataRoot ? await this.externalRoot(input.externalDataRoot) : null;
+    if (input.externalDataRoot && (overlappingPaths(input.externalDataRoot, input.source) ||
+        target.linkedPath && overlappingPaths(input.externalDataRoot, target.linkedPath)))
+      throw Error("外部地形任务目录不能与来源或目标目录重叠");
+    const externalDataRoot = input.externalDataRoot ? await this.externalRoot(input.externalDataRoot, true) : null;
     this.task = { version: 2, id: crypto.randomUUID(), name, kind: input.kind, source: input.source, chunkerJar: input.chunkerJar || "", targetWorldId: target.id, targetName: target.name, stage: "preparing", createdAt: new Date().toISOString(), attempted: 0, ...(externalDataRoot ? { externalDataRoot } : {}) };
     this.task.planning = planning;
     if (schematic) {
@@ -186,11 +215,13 @@ class ArchitectureImport {
         source = converted.outputDirectory;
       }
       this.check();
-      const library = this.externalLibrary();
+      const library = this.sourceLibrary();
       if (input.sourceWorldId && library !== this.worlds) {
-        const snapshot = path.join(this.directory(), "bedrock-source");
-        await copySnapshot(source, snapshot, () => this.check());
-        source = snapshot;
+        const original = this.worlds.find(await this.worlds.read(), null, input.sourceWorldId);
+        const info = await this.worlds.inspect(original);
+        if (!info.ready || info.deleted || original.copying || path.resolve(source).toLowerCase() !== path.resolve(info.path).toLowerCase())
+          throw Error("已登记的来源存档发生变化，请重新选择");
+        source = info.path;
       }
       const world = await library.importWorld(target.profileId, name + "（地形来源副本）", source, "copy", library === this.worlds ? input.sourceWorldId : undefined);
       this.task.sourceWorldId = world.id;
@@ -203,20 +234,20 @@ class ArchitectureImport {
     if (!this.task.sourceWorldId || this.task.capture) throw Error("来源尚未准备，或选区已经读取完成");
     if (this.task.sourceSessionId && this.sessions.workers.some(w => w.session?.id === this.task.sourceSessionId && w.session.running)) return this.state();
     return this.begin("source-starting", async () => {
-      const previousWorlds = this.sessions.worlds;
-      if (this.task.externalDataRoot) this.sessions.worlds = this.externalLibrary();
-      try {
-        const state = await this.sessions.start(this.task.sourceProfileId, this.task.sourceWorldId, null, { externalDataRoot: this.task.externalDataRoot });
-        this.task.sourceSessionId = state.selectedSession;
-      } catch (error) {
-        this.sessions.worlds = previousWorlds;
-        throw error;
-      }
+      const state = await this.sessions.start(this.task.sourceProfileId, this.task.sourceWorldId, null,
+        { externalDataRoot: this.task.externalDataRoot }, this.sourceLibrary());
+      this.task.sourceSessionId = state.selectedSession;
     }, "source-running");
   }
-  async context(which, expectedDimension) {
+  taskWorker(which, args) {
     const worker = this.actions.worker(this.task[which + "SessionId"]);
-    if (worker.session.worldId !== this.task[which + "WorldId"]) throw Error("任务与当前存档会话不匹配");
+    if (worker.session.worldId !== this.task[which + "WorldId"] ||
+        (worker.session.externalDataRoot || null) !== (this.task.externalDataRoot || null) ||
+        (args?.sessionId && args.sessionId !== worker.session.id)) throw Error("任务与当前存档会话不匹配");
+    return worker;
+  }
+  async context(which, expectedDimension, args) {
+    const worker = this.taskWorker(which, args);
     if (which === "target" && this.task.backup) {
       const world = this.worlds.find(await this.worlds.read(), null, this.task.targetWorldId);
       const info = await this.worlds.inspect(world);
@@ -224,6 +255,7 @@ class ArchitectureImport {
         throw Error("目标存档路径发生变化，不能应用旧预览或撤销记录");
     }
     const target = this.actions.target(worker), record = this.actions.record(worker);
+    if (args?.generation !== undefined && args.generation !== target.generation) throw Error("游戏会话已更新，请刷新 generation");
     if (record.busy || ["waiting", "running"].includes(record.phase)) throw Error("请先等待存档启动操作完成");
     const player = await this.actions.player(worker, target);
     if (!player) throw Error("请先进入存档，等待玩家就绪");
@@ -266,7 +298,7 @@ class ArchitectureImport {
     if (this.task.attempted) throw Error("已有目标写入记录，不能重新覆盖来源");
     const selected = model.region(args);
     if (this.task.schematicSize) checkSchematicSelection(selected, this.task.schematicSize, args.sourceDimension);
-    const context = await this.context("source", args.sourceDimension);
+    const context = await this.context("source", args.sourceDimension, args);
     this.bounds(selected, context.probe);
     this.task.region = selected;
     this.task.sourceDimension = context.probe.dimension;
@@ -289,10 +321,12 @@ class ArchitectureImport {
     await this.require(args, ["source-ready", "interrupted"]);
     if (!this.task.capture) throw Error("来源选区尚未读取完成");
     return this.begin("source-stopping", async () => {
-      const worker = this.actions.worker(this.task.sourceSessionId);
-      if (worker.session.worldId !== this.task.sourceWorldId) throw Error("来源会话已变化");
-      if (worker.session.running) await this.sessions.stop(worker.session.id);
-      this.sessions.worlds = this.worlds;
+      const worker = this.taskWorker("source", args);
+      if (worker.session.running) {
+        if (args.generation !== undefined && args.generation !== this.actions.target(worker).generation)
+          throw Error("来源会话已更新，请刷新 generation");
+        await this.sessions.stop(worker.session.id);
+      }
     }, "source-saved");
   }
   async startTarget(args) {
@@ -301,7 +335,8 @@ class ArchitectureImport {
     if (this.sessions.workers.some(w => w.session?.running && w.session.id === this.task.sourceSessionId))
       throw Error("请先保存并退出来源会话");
     if (this.task.targetSessionId && this.sessions.workers.some(w => w.session?.id === this.task.targetSessionId && w.session.running)) return this.state();
-    const resumeStage = this.task.attempted ? this.task.stage === "done" ? "done" : "interrupted" : "target-running";
+    const resumeStage = this.task.stage === "undone" ? "undone" :
+      this.task.attempted ? this.task.stage === "done" ? "done" : "interrupted" : "target-running";
     return this.begin("backing-up", async () => {
       const target = await this.worlds.run(async () => {
         await this.worlds.mutable([this.task.targetWorldId]);
@@ -309,7 +344,7 @@ class ArchitectureImport {
         const info = await this.worlds.inspect(world);
         if (!info.ready || info.deleted) throw Error("目标存档需要先正常生成并退出，再执行导入");
         await this.worlds.noLinks(info.path);
-        if (this.task.attempted) {
+        if (this.task.attempted || resumeStage === "undone") {
           if (!this.task.backup || path.resolve(info.path).toLowerCase() !== path.resolve(this.task.backup.original).toLowerCase()) throw Error("目标与原备份不匹配");
         } else {
           const folder = "backup-" + crypto.randomUUID();
@@ -333,7 +368,7 @@ class ArchitectureImport {
       if (!Array.isArray(args.offset) || args.offset.length !== 3 || !args.offset.every(Number.isSafeInteger)) throw Error("offset 必须是三个整数");
       args = { ...args, targetX: this.task.region.min[0] + args.offset[0], targetY: this.task.region.min[1] + args.offset[1], targetZ: this.task.region.min[2] + args.offset[2] };
     }
-    const options = model.placement(args, this.task.region), context = await this.context("target", args.targetDimension);
+    const options = model.placement(args, this.task.region), context = await this.context("target", args.targetDimension, args);
     this.bounds({ min: options.origin, max: options.max }, context.probe);
     const offset = options.origin.map((v, i) => v - this.task.region.min[i]);
     const plan = { id: crypto.randomUUID(), options, dimension: context.probe.dimension, target: context.target, player: context.player, counts: { changed: 0, kept: 0, air: 0, identical: 0 } };
@@ -360,10 +395,12 @@ class ArchitectureImport {
     await this.require(args, ["preview-ready"]);
     const plan = this.task.plan;
     if (args.previewId !== plan?.id || args.confirmed !== true) throw Error("请确认当前预览后再导入");
-    const context = await this.context("target");
+    const context = await this.context("target", undefined, args);
     if (!model.equal(plan.target, context.target) || plan.player !== context.player || plan.dimension !== context.probe.dimension)
       throw Error("目标会话、玩家或维度已变化，请重新预览");
     this.task.applied = 0;
+    this.task.verification = null;
+    this.task.writeSessionId = context.worker.session.id;
     return this.begin("pasting", async () => {
       const batches = await readData(this.directory(), plan.manifest);
       this.task.progress.total = batches.length;
@@ -384,8 +421,10 @@ class ArchitectureImport {
   async revoke(args) {
     await this.require(args, ["done", "interrupted"]);
     if (!this.task.attempted || args.confirmed !== true) throw Error("没有可撤销写入，或尚未确认撤销");
-    const context = await this.context("target"), plan = this.task.plan;
+    const context = await this.context("target", undefined, args), plan = this.task.plan;
     if (context.probe.dimension !== plan.dimension) throw Error("请回到导入时的目标维度再撤销");
+    this.task.verification = null;
+    this.task.writeSessionId = context.worker.session.id;
     return this.begin("undoing", async () => {
       const batches = await readData(this.directory(), plan.manifest);
       this.task.progress.total = this.task.attempted;
@@ -399,6 +438,35 @@ class ArchitectureImport {
       }
     }, "undone", context);
   }
+  async verifyTarget(args) {
+    await this.require(args, ["done", "undone"]);
+    const { stage, plan, writeSessionId } = this.task;
+    if (!plan?.manifest || !writeSessionId) throw Error("没有可核对的写入记录");
+    const context = await this.context("target", plan.dimension, args);
+    if (context.worker.session.id === writeSessionId) throw Error("请先在游戏内保存并退出，再重新启动目标核对持久化结果");
+    const field = stage === "done" ? "after" : "before";
+    this.task.verification = null;
+    return this.begin("verifying", async () => {
+      const batches = await readData(this.directory(),plan.manifest);
+      const check = { sessionId:context.worker.session.id, stage, checked:0, mismatched:0, examples:[] };
+      this.task.progress.total = batches.length;
+      for (const entry of batches) {
+        const batch = await readData(this.directory(),entry);
+        const {blocks} = await this.batch(context,{op:"read",min:batch.min,max:batch.max});
+        const positions = model.positions(batch);
+        if (!Array.isArray(blocks) || positions.length !== blocks.length) throw Error("目标读取不完整");
+        const byPosition = new Map(positions.map((pos,i)=>[pos.join(),blocks[i]]));
+        for (const write of batch.writes) {
+          check.checked++;
+          if (model.equal(byPosition.get(write.pos.join()),write[field])) continue;
+          check.mismatched++;
+          if (check.examples.length < 20) check.examples.push(write.pos);
+        }
+        this.task.progress.completed++;
+      }
+      this.task.verification = { ...check, ok:check.mismatched === 0 };
+    }, stage, context);
+  }
   async stop(args) {
     if (args.taskId !== this.task?.id) throw Error("任务已变化");
     this.controller?.abort();
@@ -407,7 +475,6 @@ class ArchitectureImport {
   }
   async dispose() {
     this.disposed = true;
-    this.sessions.worlds = this.worlds;
     this.controller?.abort();
     await this.job;
   }

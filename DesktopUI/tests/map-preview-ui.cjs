@@ -203,7 +203,22 @@ const { testResultsRoot } = require("./fixtures/artifacts.cjs");
       await panel.getByRole("combobox", { name: "维度", exact: true }).click();
       await page.getByRole("option", { name: label, exact: true }).click();
     };
-    await selectDimension("末地"); await generate(/Java · 0 个区块/);
+    // 观察补读从启动到完成，不能把缩放前的空闲状态误当作补读完成。
+    const status = panel.locator(".map-preview-status").first();
+    await status.evaluate(node => {
+      const observer = new MutationObserver(() => {
+        if (node.textContent.includes("范围 X")) return;
+        observer.disconnect();
+        node.dataset.refreshStarted = "true";
+      });
+      observer.observe(node, { subtree: true, childList: true, characterData: true });
+    });
+    await button("1:1").click();
+    await panel.getByRole("combobox", { name: "维度", exact: true }).click();
+    const endOption = page.getByRole("option", { name: "末地", exact: true });
+    await panel.locator('.map-preview-status[data-refresh-started="true"]').getByText(/范围 X/).waitFor();
+    assert(await panel.getByText("已复制坐标", { exact: true }).isVisible());
+    await endOption.click(); await generate(/Java · 0 个区块/);
     await panel.getByText("该维度没有可预览的已生成区块", { exact: true }).waitFor();
     assert.equal((await landmark()).count, 0, "dimension switch clears previous map");
     await selectDimension("主世界"); await choose(archive, true); await generate(/Java · 9 个区块/);

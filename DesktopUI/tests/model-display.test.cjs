@@ -36,13 +36,13 @@ test("geometry save keeps display outside minecraft:geometry and can clear it", 
   const library = { async list() { return { mods: [{ path: root, available: true }] }; } };
   try {
     const display = { head: displayPresets.head };
-    await saveGeometry(library, { path: geo, identifier: "geometry.demo", bones, textureWidth: 16, textureHeight: 16, display }, null, null);
+    const saved = await saveGeometry(library, { path: geo, revision: (await readGeometry(library, geo)).revision, identifier: "geometry.demo", bones, textureWidth: 16, textureHeight: 16, display }, null, null);
     const text = await fs.readFile(geo, "utf8");
     const stored = JSON.parse(text);
     assert.deepEqual(stored.dgn_display["geometry.demo"].head, displayPresets.head);
     assert.equal(stored["minecraft:geometry"][0].description.dgn_display, undefined);
     assert.deepEqual((await readGeometry(library, geo, null, null)).geometries[0].display, display);
-    await saveGeometry(library, { path: geo, identifier: "geometry.demo", bones, display: {} }, null, null);
+    await saveGeometry(library, { path: geo, revision: saved.revision, identifier: "geometry.demo", bones, display: {} }, null, null);
     const cleared = JSON.parse(await fs.readFile(geo, "utf8"));
     assert.equal(cleared.dgn_display, undefined);
     assert.deepEqual((await readGeometry(library, geo, null, null)).geometries[0].bones[0].name, "body");

@@ -31,7 +31,7 @@ async function sourceFiles(root) {
   const stat = await fs.lstat(path.join(root, "level.dat"));
   if (!stat.isFile() || stat.isSymbolicLink()) throw Error("level.dat 无效");
   files.push(["level.dat", stat.size, stat.mtimeMs, stat.ctimeMs]);
-  for (const name of ["world_behavior_packs.json", "world_resource_packs.json", POLICY_FILE]) {
+  for (const name of ["world_behavior_packs.json", "world_resource_packs.json", "netease_world_behavior_packs.json", "netease_world_resource_packs.json", POLICY_FILE]) {
     const info = await fs.lstat(path.join(root, name)).catch(e => { if (e.code === "ENOENT") return null; throw e; });
     if (!info) continue;
     if (!info.isFile() || info.isSymbolicLink()) throw Error("存档启用清单无效");
@@ -40,7 +40,7 @@ async function sourceFiles(root) {
   return files.sort((a, b) => a[0].localeCompare(b[0]));
 }
 
-async function scanWorldData({ source, dataRoot, scope = "all", reuseFingerprint, onProgress = () => {} }) {
+async function scanWorldData({ source, dataRoot, scope = "all", packContext, reuseFingerprint, onProgress = () => {} }) {
   if (typeof source !== "string" || !path.isAbsolute(source)) throw Error("请选择存档来源");
   if (!["all", "gameplay", "world", "entities"].includes(scope)) throw Error("数据读取范围无效");
   const identity = await inspectSelection(source), archive = /\.(zip|mcworld)$/i.test(source);
@@ -59,7 +59,8 @@ async function scanWorldData({ source, dataRoot, scope = "all", reuseFingerprint
   onProgress("检查来源是否变化", 0, null);
   const before = await sourceFiles(root);
   fingerprint ||= fingerprintFor(before);
-  if (reuseFingerprint === fingerprint) {
+  if (packContext) fingerprint = crypto.createHash("sha256").update(JSON.stringify([fingerprint,packContext])).digest("hex");
+  if (!packContext?.entries.length && reuseFingerprint === fingerprint) {
     if (JSON.stringify(before) !== JSON.stringify(await sourceFiles(root))) throw Error("来源在检查期间变化，请保存退出游戏后重新读取");
     await verifySelection(identity); return { source, reused: true };
   }
@@ -75,13 +76,37 @@ async function scanWorldData({ source, dataRoot, scope = "all", reuseFingerprint
   onProgress("核对存档模组与启用清单", 0, null);
   const content = await new ContentIndex(null).scan({ root, sourceId: "world" });
   let bindings = null, netease = false, extraData = false;
-  if (format === "bedrock" && before.some(([name]) => name === "world_behavior_packs.json")) {
+  const bindingFile = ["world_behavior_packs.json","netease_world_behavior_packs.json"].find(file => before.some(([name]) => name === file));
+  if (format === "bedrock" && bindingFile) {
     try {
-      bindings = JSON.parse((await readFile(path.join(root, "world_behavior_packs.json"), MAX_BYTES)).toString("utf8").replace(/^\uFEFF/, ""));
+      bindings = JSON.parse((await readFile(path.join(root, bindingFile), MAX_BYTES)).toString("utf8").replace(/^\uFEFF/, ""));
       if (!Array.isArray(bindings) || bindings.some(row => !row || typeof row.pack_id !== "string" || !Array.isArray(row.version) || row.version.length !== 3 || !row.version.every(Number.isInteger))) throw Error("存档启用清单结构无效");
-    } catch (error) { bindings = null; fail("world_behavior_packs.json", error); }
+    } catch (error) { bindings = null; fail(bindingFile, error); }
   }
-  const capabilities = detectCapabilities(format === "bedrock" ? content.packs : [], format === "bedrock" ? bindings : []);
+  const packs = [...content.packs];
+  const roots = new Set(packs.map(p => path.resolve(p.path).toLowerCase()));
+  const bindingsInvalid = bindingFile && bindings === null;
+  let external = false;
+  if (format === "bedrock" && packContext?.entries.length) {
+    onProgress("核对" + packContext.basis + "中的外部模组", 0, packContext.entries.length);
+    for (const folder of [...new Set(packContext.entries)]) {
+      if (roots.has(path.resolve(folder).toLowerCase())) continue;
+      try {
+        await inspectSelection(folder,"directory");
+        const found = await new ContentIndex(null).scan({root:folder, sourceId:packContext.basis});
+        for (const pack of found.packs) {
+          const key = path.resolve(pack.path).toLowerCase();
+          if (pack.kind !== "behavior" || roots.has(key)) continue;
+          roots.add(key);
+          packs.push(pack);
+          (bindings ||= []).push({pack_id:pack.id, version:pack.version});
+          external = true;
+        }
+      } catch (error) { fail(packContext.basis, error); }
+    }
+  }
+  const basis = [bindingFile,external && packContext.basis].filter(Boolean).join(" + ");
+  const capabilities = detectCapabilities(format === "bedrock" ? packs : [], format === "bedrock" ? (bindingsInvalid ? null : bindings) : [], basis || undefined);
   function record(parsed, key, offset, kind, dimension = null, revision = null) {
     const value = parsed.value;
     if (key === "level.dat" && format === "bedrock") versionMarkers = Object.fromEntries(["MinimumCompatibleClientVersion", "lastOpenedWithVersion", "baseGameVersion", "StorageVersion", "NetworkVersion"].filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
@@ -184,6 +209,6 @@ async function scanWorldData({ source, dataRoot, scope = "all", reuseFingerprint
   return { source, format, scope, fingerprint, generatedAt: new Date().toISOString(), complete: !truncated && !statistics.failed, truncated, statistics, issues, objects, relations,
     capabilities, edition: netease ? "netease" : format, extraData, availableKinds: availableKinds(capabilities, extraData),
     versionPolicy, versionMarkers, editable: !/\.(zip|mcworld)$/i.test(source) && format === "bedrock",
-    coverage: "已保存的受支持记录；未生成区块、内存状态、外部模组定义及动态脚本不在本次检查范围。实体记录不代表当前加载或存活状态。", rules: ["NBT", "网易 scriptData 16/32 位与 MessagePack", "Custom NPC V3", "Quest Engine quest_item/allitem", "Miao Command Library V2"] };
+    coverage: (external ? "已核对" + packContext.basis + "中的外部行为包布局。 " : "") + "已保存的受支持记录；未生成区块、内存状态、外部模组定义及动态脚本不在本次检查范围。实体记录不代表当前加载或存活状态。", rules: ["NBT", "网易 scriptData 16/32 位与 MessagePack", "Custom NPC V3", "Quest Engine quest_item/allitem", "Miao Command Library V2"] };
 }
 module.exports = { scanWorldData, sourceFiles };

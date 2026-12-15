@@ -270,8 +270,11 @@ class OreJoin {
     if (Date.now() >= context.deadline) throw Error("本次自动加入已超时，未发送入房请求");
     context.sent = true;
     await context.cdp.evaluate(context.script.send(row.id));
+    // 房主独立核对入房结果。避免跨过菜单销毁后再关闭已失效的 Gameface 页面连接。
+    if (context.releaseAfterDispatch) await this.close(context);
   }
   async status(context) {
+    if (context.closed) return;
     let d;
     try {
       d = JSON.parse(await context.cdp.evaluate(context.script.read));

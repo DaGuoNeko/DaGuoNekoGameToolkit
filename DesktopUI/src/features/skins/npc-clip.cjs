@@ -26,7 +26,7 @@ function trackOf(value) {
       const incoming = !Array.isArray(frame) && frame?.pre !== undefined ? vectorOf(frame.pre) : null;
       const step = !!incoming && frame?.post !== undefined && frame?.lerp_mode !== "catmullrom";
       const mode = frame?.lerp_mode === "catmullrom" ? "catmullrom" : step ? "step" : "";
-      frames.push(incoming ? [round(at), ...vec, mode, incoming] : mode ? [round(at), ...vec, mode] : [round(at), ...vec]);
+      frames.push(incoming ? [at, ...vec, mode, incoming] : mode ? [at, ...vec, mode] : [at, ...vec]);
     }
   }
   frames.sort((a, b) => a[0] - b[0]);
@@ -177,8 +177,7 @@ function repeats(loop) {
 function setBoneKey(animation, bone, channel, time, vector) {
   const kind = channel === "position" || channel === "scale" ? channel : "rotation";
   requireNumericChannel(animation, bone, kind);
-  const snapped = Math.max(0, Math.round(Number(time) * 20) / 20);
-  const at = Object.keys(animation?.bones?.[bone]?.[kind] || {}).find(key => Number(key) === snapped) ?? snapped.toFixed(2);
+  const at = frameKey(animation?.bones?.[bone]?.[kind], time);
   const next = {
     ...animation,
     loop: keptLoop(animation?.loop),
@@ -192,8 +191,7 @@ function setBoneKey(animation, bone, channel, time, vector) {
   if (previous && !Array.isArray(previous) && typeof previous === "object") frames[at] = { ...previous, post: frames[at] };
   current[kind] = frames;
   next.bones[bone] = current;
-  next.animation_length = Math.max(next.animation_length, ...Object.keys(frames).map(Number), 1);
-  next.animation_length = Math.round(next.animation_length * 20) / 20;
+  next.animation_length = Math.max(next.animation_length, Number(at));
   return next;
 }
 
@@ -203,7 +201,9 @@ function setRotationKey(animation, bone, time, rotation) {
 
 function keyMode(animation, bone, channel, time) {
   const kind = channel === "position" || channel === "scale" ? channel : "rotation";
-  const frame = animation?.bones?.[bone]?.[kind]?.[snapTime(time)];
+  const frames = animation?.bones?.[bone]?.[kind];
+  const key = Object.keys(frames || {}).find(item => Number(item) === time);
+  const frame = key === undefined ? null : frames[key];
   if (!frame || Array.isArray(frame)) return "linear";
   if (frame.lerp_mode === "catmullrom") return "catmullrom";
   if (Array.isArray(frame.pre) && Array.isArray(frame.post)) return "step";
@@ -213,8 +213,8 @@ function keyMode(animation, bone, channel, time) {
 function setKeyMode(animation, bone, channel, time, mode) {
   const kind = channel === "position" || channel === "scale" ? channel : "rotation";
   requireNumericChannel(animation, bone, kind);
-  const at = snapTime(time);
   const frames = animation?.bones?.[bone]?.[kind];
+  const at = frameKey(frames, time);
   if (!frames || typeof frames !== "object" || Array.isArray(frames) || !Object.prototype.hasOwnProperty.call(frames, at)) return animation;
   const wanted = mode === "catmullrom" ? "catmullrom" : mode === "step" ? "step" : "linear";
   if (keyMode(animation, bone, channel, time) === wanted) return animation;
@@ -234,8 +234,13 @@ function setKeyMode(animation, bone, channel, time, mode) {
   return next;
 }
 
-function snapTime(time) {
-  return Math.max(0, Math.round((Number(time) || 0) * 20) / 20).toFixed(2);
+function frameKey(frames, time) {
+  const value = Number(time);
+  if (!Number.isFinite(value) || value < 0 || value > 10000) throw Error("关键帧时间必须在 0–10000 秒之间");
+  // 导入的时间可能不在编辑器网格上，优先沿用原始键名。
+  const matches = Object.keys(Array.isArray(frames) ? {} : frames || {}).filter(key => Number(key) === value);
+  if (matches.length > 1) throw Error("关键帧时间重复，请先修复源文件");
+  return matches[0] ?? (Number(value.toFixed(2)) === value ? value.toFixed(2) : String(value));
 }
 
 function frameEntries(animation, bone, channel) {

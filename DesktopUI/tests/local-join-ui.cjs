@@ -11,7 +11,7 @@ const { WorkspaceStore } = require("../electron/services.cjs"),
 const { testResultsRoot } = require("./fixtures/artifacts.cjs");
 (async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "dgn-local-join-ui-"));
-  let app;
+  let app, page;
   try {
     const data = path.join(root, "data"),
       game = path.join(root, "Game.exe"),
@@ -64,7 +64,7 @@ const { testResultsRoot } = require("./fixtures/artifacts.cjs");
         DGN_LOCAL_JOIN_PROBE: probe,
       },
     });
-    const page = await app.firstWindow();
+    page = await app.firstWindow();
     page.setDefaultTimeout(20000);
     await page.emulateMedia({ reducedMotion: "reduce" });
     const errors = [];
@@ -101,6 +101,9 @@ const { testResultsRoot } = require("./fixtures/artifacts.cjs");
       await new Promise((r) => setTimeout(r, 100));
     }
     assert.equal(hosts.filter((h) => h.ready).length, 2);
+    const hostA = hosts.find((h) => h.worldName === "World A");
+    await call("launch.select", { sessionId: hostA.sessionId });
+    await page.getByRole("combobox", { name: "当前运行会话", exact: true }).filter({ hasText: /World A/ }).waitFor();
     await page
       .getByRole("button", { name: "启动联机客户端", exact: true })
       .click();
@@ -108,11 +111,7 @@ const { testResultsRoot } = require("./fixtures/artifacts.cjs");
       name: "加入哪个主存档",
       exact: true,
     });
-    assert(
-      await page
-        .getByRole("button", { name: "启动并加入", exact: true })
-        .isDisabled(),
-    );
+    await select.filter({ hasText: /World A/ }).waitFor();
     await select.click();
     await page.getByRole("option", { name: /^World B ·/ }).click();
     assert.match(await page.getByRole("combobox", { name: "本次联机游戏版本", exact: true }).innerText(), /3\.10\.0\.436581/);
@@ -175,7 +174,7 @@ const { testResultsRoot } = require("./fixtures/artifacts.cjs");
             "Product UI/IPC/ClientJoiner host selection with fake launcher; native join intentionally stops at transport.create",
           checks: [
             "no host disables join",
-            "multiple hosts require explicit selection",
+            "preselect the current console session and allow a different host",
             "selected B runtime reaches native boundary",
             "stopped A does not switch to B",
             "world console preselects its own host",
@@ -189,7 +188,14 @@ const { testResultsRoot } = require("./fixtures/artifacts.cjs");
     );
     console.log("PASS local join picker UI");
   } finally {
-    if (app) await app.close();
+    if (app) {
+      try {
+        if (page && !page.isClosed()) await page.evaluate(async () => {
+          for (const host of await window.toolkit.call("launch.hosts"))
+            await window.toolkit.call("launch.stop", { sessionId: host.sessionId });
+        });
+      } finally { await app.close(); }
+    }
     assert.equal(path.dirname(root), path.resolve(os.tmpdir()));
     assert(path.basename(root).startsWith("dgn-local-join-ui-"));
     await fs.rm(root, { recursive: true, force: true });

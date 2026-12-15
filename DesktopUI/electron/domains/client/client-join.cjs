@@ -361,6 +361,7 @@ class ClientJoiner {
             const row = await this.transport.discover(context, job.room);
             check();
             if (row) {
+              context.releaseAfterDispatch = true;
               await this.transport.dispatch(context, row);
               dispatched = true;
               this.progress(

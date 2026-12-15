@@ -669,6 +669,7 @@ export function TextureDesk({ role = "edit", geometryPath, worldId, textureWidth
   const [paintTool, setPaintTool] = useState("brush");
   const [outline, setOutline] = useState(false);
   const [mirrorPaint, setMirrorPaint] = useState(false);
+  const [roundBrush, setRoundBrush] = useState(false);
   const [selection, setSelectionState] = useState(null);
   const selectionRef = useRef(null);
   function setSelection(value) { selectionRef.current = value; setSelectionState(value); }
@@ -695,7 +696,7 @@ export function TextureDesk({ role = "edit", geometryPath, worldId, textureWidth
   const [strokeFuture, setStrokeFuture] = useState(0);
   const maskEditing = editTarget.current === "mask" && !!layersRef.current[activeLayer.current]?.mask;
   const inkColor = maskEditing ? "#" + maskValue.toString(16).padStart(2, "0").repeat(3) : color;
-  live.current = { role, color: inkColor, opacity, brush, paintTool, outline, mirrorPaint, bones, paintBones, picked, current, onPick, onFace, uvFace, onUv, onUvEnd, onPreview };
+  live.current = { role, color: inkColor, opacity, brush, paintTool, outline, mirrorPaint, roundBrush, bones, paintBones, picked, current, onPick, onFace, uvFace, onUv, onUvEnd, onPreview };
 
   useEffect(() => {
     if (role !== "paint") return undefined;
@@ -1256,6 +1257,8 @@ export function TextureDesk({ role = "edit", geometryPath, worldId, textureWidth
     };
     for (let y = top; y < top + size; y += 1) {
       for (let x = left; x < left + size; x += 1) {
+        if (live.current.roundBrush &&
+            (2*(x-left)+1-size)**2 + (2*(y-top)+1-size)**2 > size**2) continue;
         pixel(x, y);
         if (!live.current.mirrorPaint) continue;
         const other = mirrorPaintAt(live.current.paintBones, x, y);
@@ -1346,7 +1349,8 @@ export function TextureDesk({ role = "edit", geometryPath, worldId, textureWidth
     ctx.fillStyle = ink;
     ctx.strokeStyle = ink;
     ctx.lineWidth = Math.max(1, Math.min(16, live.current.brush | 0));
-    ctx.lineCap = "round";
+    ctx.lineCap = ctx.lineWidth === 1 && (x === mark.x && x === point.x || y === mark.y && y === point.y)
+      ? "square" : "round";
     if (mark.shape === "line") {
       // 对齐像素中心，单像素横线和竖线不会落在两个像素之间。
       ctx.beginPath();
@@ -1701,6 +1705,7 @@ export function TextureDesk({ role = "edit", geometryPath, worldId, textureWidth
         <button type="button" aria-pressed={paintTool === "rect"} onClick={() => setPaintTool("rect")}>矩形</button>
         <button type="button" aria-pressed={paintTool === "ellipse"} onClick={() => setPaintTool("ellipse")}>椭圆</button>
         <button type="button" aria-pressed={paintTool === "line"} onClick={() => setPaintTool("line")}>直线</button>
+        <button type="button" aria-label="圆形笔刷" aria-pressed={roundBrush} onClick={() => setRoundBrush(value=>!value)}>{roundBrush ? "圆笔" : "方笔"}</button>
         <button type="button" aria-label="镜像绘制" aria-pressed={mirrorPaint} onClick={() => setMirrorPaint(value => !value)}>镜像</button>
         <button type="button" aria-pressed={paintTool === "select"} onClick={() => setPaintTool("select")}>选区</button>
         <button type="button" aria-pressed={paintTool === "wand"} onClick={() => setPaintTool("wand")}>魔棒</button>

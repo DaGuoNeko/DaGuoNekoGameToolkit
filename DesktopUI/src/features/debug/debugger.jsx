@@ -212,6 +212,9 @@ export function ReloadActions({ context, ready, compact = false }) {
           >
             {sources.error || sources.message}
           </p>
+          {!!sources.sharedSources?.length && <details className="notice"><summary>本次运行与其他会话共用源码，修改文件会影响这些会话</summary>
+            {sources.sharedSources.map(row=><p key={row.sessionId + row.path}>{row.name || row.sessionId} · <code>{row.path}</code></p>)}
+          </details>}
           {!!sources.activeSources?.length && (
             <details>
               <summary>查看本次运行的模组来源</summary>

@@ -238,7 +238,7 @@ class HostIsolation {
         (await this.digest(launcher)) !== MCDK_HASH)
       throw Error("内置 MCDK 构建校验失败，请完整解压新版工具箱");
   }
-  async prepare(worldId, config, launcher, runDirectory, allowPrivate = true) {
+  async prepare(worldId, config, launcher, runDirectory, allowPrivate = true, worlds = this.worlds) {
     // Preserve legacy/custom launcher compatibility, but never allow it to run
     // a second host by pretending that its shared deployment is isolated.
     const assessment = await this.assess(config, launcher, allowPrivate);
@@ -248,9 +248,9 @@ class HostIsolation {
     if (!privateHost && !runDirectory) return null;
     if ((await this.digest(launcher)) !== MCDK_HASH)
       throw Error("原目录保护需要使用已验证的内置 MCDK，请在设置中恢复内置启动器");
-    const before = await this.worlds.run(async () => {
-      const w = this.worlds.find(await this.worlds.read(), null, worldId),
-        info = await this.worlds.inspect(w);
+    const before = await worlds.run(async () => {
+      const w = worlds.find(await worlds.read(), null, worldId),
+        info = await worlds.inspect(w);
       if (info.deleted || w.copying || (info.present && !info.ready))
         throw Error("存档不可用，已停止独立主机启动");
       const actual = info.present
@@ -264,13 +264,13 @@ class HostIsolation {
       .digest("hex");
     const roaming = privateHost
         ? path.join(this.base, "DgnGT-R-" + fingerprint.slice(0, 16))
-        : this.worlds.appDataOverride || process.env.APPDATA,
+        : worlds.appDataOverride || process.env.APPDATA,
       local = privateHost
         ? path.join(this.base, "DgnGT-L-" + fingerprint.slice(0, 16))
-        : this.worlds.appDataOverride ? path.join(path.dirname(this.worlds.appDataOverride), "game-local-data") : process.env.LOCALAPPDATA,
+        : worlds.appDataOverride ? path.join(path.dirname(worlds.appDataOverride), "game-local-data") : process.env.LOCALAPPDATA,
       low = privateHost
         ? path.join(this.base, "DgnGT-W-" + fingerprint.slice(0, 16))
-        : this.worlds.appDataOverride ? path.join(path.dirname(this.worlds.appDataOverride), "game-low-data") : path.join(os.homedir(), "AppData/LocalLow");
+        : worlds.appDataOverride ? path.join(path.dirname(worlds.appDataOverride), "game-low-data") : path.join(os.homedir(), "AppData/LocalLow");
     // This native game's Windows Python loader slices module paths by segment
     // count. Match the normal C:/Users/<user>/AppData/Roaming depth exactly.
     if (privateHost && roaming.replaceAll("\\", "/").split("/").length !== 5)
@@ -308,9 +308,9 @@ class HostIsolation {
             { flag: "wx" },
           );
       }
-      await this.worlds.run(async () => {
-        const w = this.worlds.find(await this.worlds.read(), null, worldId),
-          info = await this.worlds.inspect(w);
+      await worlds.run(async () => {
+        const w = worlds.find(await worlds.read(), null, worldId),
+          info = await worlds.inspect(w);
         if (
           info.deleted ||
           w.copying ||

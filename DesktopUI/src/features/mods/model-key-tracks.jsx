@@ -137,8 +137,8 @@ export function KeyTracks({ rows, boneName, channel, length, time, selection, di
                 {track.times.map(at => {
                   const id = JSON.stringify([row.name, track.channel, at]);
                   const chosen = selectedIds.has(id), offset = ghostIds.has(id) ? ghost.delta : 0;
-                  return <button type="button" key={at} disabled={disabled} aria-pressed={chosen} aria-label={"关键帧 " + track.label + " " + at.toFixed(2)}
-                    className={chosen ? "active" : active && channel === track.channel && Math.abs(at - time) < 0.001 ? "current" : ""}
+                  return <button type="button" key={at} disabled={disabled} aria-pressed={chosen} aria-label={"关键帧 " + track.label + " " + (Number(at.toFixed(2)) === at ? at.toFixed(2) : String(at))}
+                    className={chosen ? "active" : active && channel === track.channel && at === time ? "current" : ""}
                     style={{ "--at": length ? Math.min(1, Math.max(0, (at + offset) / length)) : 0 }}
                     onPointerDown={event => {
                       skipClick.current = false;

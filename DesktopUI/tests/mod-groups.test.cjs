@@ -14,6 +14,14 @@ test("behavior and resource halves with the same stem are one mod", () => {
   assert.deepEqual(mods[1].packIds, ["b2"]);
 });
 
+test("ambiguous pack halves cannot be paired by traversal order or across sources", () => {
+  const a = { kind:"behavior", name:"same", packName:"libB", packId:"b" };
+  const b = { kind:"resource", name:"same", packName:"libR", packId:"r" };
+  for (const list of [[a,b,{...b,packId:"r2"}],[a,b,{...a,packId:"b2"}],[a,{...b,sourceId:"different"}]]) {
+    for (const order of [list,[...list].reverse()]) assert(groupMods(order).every(group=>group.packIds.length===1));
+  }
+});
+
 test("same display name pairs one behavior pack with one resource pack", () => {
   const mods = groupMods([
     { kind: "behavior", name: "自定义NPC", packName: "npc_logic", packId: "b" },

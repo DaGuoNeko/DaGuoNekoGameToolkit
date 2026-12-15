@@ -227,7 +227,7 @@ class Sessions extends EventEmitter {
   }
   profileRunning(id) {
     return this.workers.some(
-      (w) => w.session?.running && w.session.projectId === id,
+      (w) => (w.session?.running || w.stopping) && w.session?.projectId === id,
     );
   }
   gameIsRunning(file) {
@@ -292,9 +292,9 @@ class Sessions extends EventEmitter {
       return Promise.reject(Error("玩家名应为 1–32 个字符，不能包含控制字符"));
     return this.start(null, null, { userName: userName.trim() });
   }
-  enqueueStart(worldId, task) {
+  enqueueStart(worldId, task, profileId = null) {
     if (this.closed) return Promise.reject(Error("工具箱正在关闭，不能启动游戏"));
-    const entry = { worldId, phase: "queued" };
+    const entry = { worldId, phase: "queued", ...(profileId ? { profileId } : {}) };
     this.pendingStarts.push(entry);
     this.publish();
     const operation = this.startQueue.then(async () => {
@@ -309,11 +309,14 @@ class Sessions extends EventEmitter {
     this.startQueue = operation.catch(() => {});
     return operation;
   }
-  start(profileId, worldId = null, blank = null, automation = null) {
-    const task = () => this.startPrepared(profileId, worldId, blank, automation);
+  start(profileId, worldId = null, blank = null, automation = null, worlds = this.worlds) {
+    // 等待目标操作时不占用索引队列，也不发布 starting，避免互相等待。
+    const prepare = () => this.startPrepared(profileId, worldId, blank, automation, worlds);
+    const task = () => worldId && worlds?.withWorldLock
+      ? worlds.withWorldLock(worldId, prepare) : prepare();
     if (this.restartReservation && automation?.restartReservation === this.restartReservation)
       return task();
-    return this.enqueueStart(worldId, task);
+    return this.enqueueStart(worldId, task, profileId);
   }
   runningWorlds(excludingSessionId) {
     return this.workers.map((w) => w.session).filter(
@@ -396,15 +399,35 @@ class Sessions extends EventEmitter {
     const launcher = this.store.value.settings.LauncherPath || this.runtime;
     const assessment = await this.assessWorld(await this.configureWorld(world, config, profile), launcher, running);
     if (info.present) await assertLaunchVersion(info.path, engine.version);
-    return { worldId, gameSource, engineVersion: engine.version, mode: assessment.reason ? "shared" : "isolated", reason: assessment.reason };
+    return { worldId, gameSource, engineVersion: engine.version, engineCapabilities:engine.capabilities, mode: assessment.reason ? "shared" : "isolated", reason: assessment.reason };
   }
-  async checkWorldAssets(worldId, mode = "strict") {
-    const assets = await this.worlds.validateAssets(worldId);
-    if (!assets.ok && mode !== "report")
-      throw Error("WORLD_ASSET_PREFLIGHT_FAILED：" + JSON.stringify(assets));
-    return { ok: assets.ok, digest: assets.digest, errorCount: assets.errors.length, errors: assets.errors.slice(0, 20), mode };
+  async inspectWorldAssets(worldId) {
+    await this.store.queue;
+    await this.profiles?.queue.catch(() => {});
+    const world = this.worlds.find(await this.worlds.read(), null, worldId);
+    const profileId = world.profileId || world.projectId;
+    const snapshot = await (this.profiles ? this.profiles.read(profileId) : this.store.readProject(profileId));
+    if (!snapshot.config) throw Error(snapshot.error || "存档未绑定可用的启动配置");
+    const profile = snapshot.project || this.store.project(profileId);
+    const config = resolvePaths(snapshot.config, profile.baseDirectory || profile.root);
+    const assets = await this.worlds.validateAssets(worldId, config);
+    return { ...assets, profileId, profileName: profile.name };
   }
-  async startPrepared(profileId, worldId, blank, automation) {
+  async checkWorldAssets(worldId, mode = "strict", config = {}, expectedDigest, worlds = this.worlds) {
+    const assets = await worlds.validateAssets(worldId, config);
+    const counts = {};
+    for (const item of assets.errors) counts[item.type] = (counts[item.type] || 0) + 1;
+    const summary = { ok: assets.ok, digest: assets.digest, errorCount: assets.errors.length,
+      warningCount: assets.warnings?.length || 0, counts, mode,
+      errors: assets.errors.slice(0, 20).map(({type,file,key,pack,error,reason,index}) =>
+        ({type,file:file?.slice(0,256),key:key?.slice(0,64),pack:pack?.slice(0,128),error:error?.slice(0,160),reason,index})) };
+    const unsafe = assets.errors.find(e => e.type === "asset_scan_failed");
+    if (unsafe) throw Error("无法安全检查资源目录，请检查链接和访问权限：" + unsafe.file);
+    if (mode === "report" ? !expectedDigest || expectedDigest !== assets.digest : !assets.ok)
+      throw Error("WORLD_ASSET_PREFLIGHT_FAILED：" + JSON.stringify(summary));
+    return summary;
+  }
+  async startPrepared(profileId, worldId, blank, automation, worlds = this.worlds) {
     if (this.closed) throw Error("工具箱正在关闭，不能启动游戏");
     if (
       this.restartReservation &&
@@ -422,7 +445,6 @@ class Sessions extends EventEmitter {
     try {
       await this.store.queue;
       await this.profiles?.queue.catch(() => {});
-      await automation?.beforeStart?.();
       const runId = crypto.randomUUID(),
         runDir = path.join(
           automation?.externalDataRoot || path.join(path.dirname(this.store.file), "runs"),
@@ -486,6 +508,9 @@ class Sessions extends EventEmitter {
       }
       const resolved = this.resolveGame(automation?.runtimeConfig || snapshot.config, profile, automation?.gameExecutablePath);
       let config = resolved.config;
+      // 配置解析后、隔离及文件准备前检查本次实际启用的资源。
+      if (automation?.beforeStart) await automation.beforeStart(config);
+      else if (worldId && worlds?.validateAssets) await this.checkWorldAssets(worldId, "strict", config, undefined, worlds);
       const launchSource = {
         mode:
           automation?.runtimeConfig || blank
@@ -516,7 +541,7 @@ class Sessions extends EventEmitter {
       const engine = await this.engineInfo(config.game_executable_path);
       const checkWorldVersion = async () => {
         if (!worldId) return;
-        const info = await this.worlds.inspect(this.worlds.find(await this.worlds.read(), null, worldId));
+        const info = await worlds.inspect(worlds.find(await worlds.read(), null, worldId));
         if (info.present) await assertLaunchVersion(info.path, engine.version);
       };
       if (
@@ -525,13 +550,13 @@ class Sessions extends EventEmitter {
       )
         throw Error("主机与来宾游戏构建不一致，未启动客户端");
       if (worldId) {
-        const world = await this.worlds.launchWorld(
+        const world = await worlds.launchWorld(
           worldId,
           profileId,
           !!quickTest,
         );
         if (quickTest)
-          await this.worlds.saveQuickTest(worldId, quickTest.modIds);
+          await worlds.saveQuickTest(worldId, quickTest.modIds);
         launchActions = normalizeActions(world.actions);
         config = await this.configureWorld(world, config, profile);
         const launcher = this.store.value.settings.LauncherPath || this.runtime;
@@ -544,7 +569,10 @@ class Sessions extends EventEmitter {
           launcher,
           runDir,
           this.store.value.settings.IndependentWorlds !== false,
+          worlds,
         );
+        if (worlds !== this.worlds && isolated?.mode !== "isolated")
+          throw Error("外部来源副本需要独立主机挂载，请检查启动器和游戏版本");
         phase = "launch.configure"; phaseStarted = Date.now();
         if (isolated?.mode === "isolated") transition.actualWorldPath = isolated.actualWorld;
         if (
@@ -558,7 +586,7 @@ class Sessions extends EventEmitter {
                 "当前启动环境未建立独立主机隔离，请保存退出后检查启动环境"),
           );
         if (world.embeddedPacks)
-          config.included_mod_dirs = await this.worlds.prepareWorldPacks(
+          config.included_mod_dirs = await worlds.prepareWorldPacks(
             world.id,
             world.embeddedPacks,
             config.included_mod_dirs,
@@ -636,18 +664,13 @@ class Sessions extends EventEmitter {
           };
         },
       };
-      const appData = isolated
-        ? isolated.roaming
-        : automation?.externalDataRoot
-          ? path.join(automation.externalDataRoot, "game-data")
-        : worldId
-          ? this.worlds.appDataOverride
-          : path.join(runDir, "game-data");
+      const appData = isolated ? isolated.roaming
+        : worldId ? worlds.appDataOverride : path.join(runDir, "game-data");
       const ownedWorlds = {
-        run: (fn) => this.worlds.run(fn),
+        run: (fn) => worlds.run(fn),
         checkLaunch: (id, value) =>
           worldId
-            ? this.worlds.checkLaunch(quickTest ? null : id, value)
+            ? worlds.checkLaunch(quickTest ? null : id, value)
             : null,
         appDataOverride: appData,
         get queue() {
@@ -708,6 +731,7 @@ class Sessions extends EventEmitter {
           : {}),
         bridge,
         worlds: ownedWorlds,
+        historyDirectory: automation?.externalDataRoot && path.join(automation.externalDataRoot, "logs"),
         detectRunning,
         beforeSpawn: async () => {
           await checkWorldVersion();

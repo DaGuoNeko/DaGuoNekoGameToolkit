@@ -25,6 +25,23 @@ async function fixture(t) {
   }));
   return { root, pack };
 }
+test("resource fields distinguish names from mapped texture paths", async t => {
+  const { root, pack } = await fixture(t);
+  await fs.writeFile(path.join(pack,"entity.json"), JSON.stringify({profile:"", profileName:"absent.png",
+    textures:{default:"textures/missing.png",alt:"textures/ok.png"}, fileset:"", empty_texture:""}));
+  const {errors} = await validateWorldAssets(root);
+  assert.deepEqual(errors.map(row=>row.key).sort(), ["empty_texture","textures.default"]);
+});
+test("IDAT corruption is rejected even when the chunk CRC still matches", async t => {
+  const { root, pack } = await fixture(t);
+  const broken = Buffer.from(png);
+  const at = broken.indexOf("IDAT"), end = at + 4 + broken.readUInt32BE(at-4);
+  broken[at+4] = 0;
+  broken.writeUInt32BE(require("node:zlib").crc32(broken.subarray(at,end)),end);
+  await fs.writeFile(path.join(pack,"textures","bad.png"),broken);
+  const result = await validateWorldAssets(root);
+  assert.match(result.errors[0].error,/IDAT/);
+});
 test("world asset preflight validates PNG structure, empty paths and missing references", async (t) => {
   const f = await fixture(t);
   await fs.writeFile(path.join(f.pack, "ui.jsonc"), `{
@@ -40,6 +57,60 @@ test("world asset preflight validates PNG structure, empty paths and missing ref
   assert(result.errors.some(e => e.type === "empty_resource_path"));
   assert.equal(result.errors.length, 2);
   assert.equal(result.packs[0].pngs, 1);
+});
+test("historical warning patterns keep recoverable image and UI cases separate from missing atlas images", async t => {
+  for (const [images,empty,atlases] of [[6,3,0],[17,5,137]]) {
+    const { root,pack }=await fixture(t);
+    await fs.mkdir(path.join(pack,"ui"));
+    await fs.writeFile(path.join(pack,"ui","slots.json"),JSON.stringify(
+      Array.from({length:empty},()=>({texture:""}))));
+    for(let i=0;i<images;i++) await fs.writeFile(path.join(pack,"textures",i+".png"),Buffer.concat([png,Buffer.alloc(3)]));
+    for(let i=0;i<atlases;i++) await fs.writeFile(path.join(pack,"textures",i+".json"),JSON.stringify({
+      frames:[{filename:"frame-"+i+".png",frame:{x:0,y:0,w:1,h:1}}],meta:{image:"ok.png"},
+    }));
+    const report=await validateWorldAssets(root);
+    assert.equal(report.errors.length,0);
+    assert.equal(report.warnings.filter(row=>row.type==="png_trailing_data").length,images);
+    assert.equal(report.warnings.filter(row=>row.type==="empty_resource_path").length,empty);
+    if(atlases) {
+      await fs.unlink(path.join(pack,"textures","ok.png"));
+      const missing=await validateWorldAssets(root);
+      assert.equal(missing.errors.filter(row=>row.type==="missing_resource_reference").length,atlases);
+    }
+  }
+});
+
+test("atlas metadata resolves sibling images, checks frame bounds and ignores frame labels", async t => {
+  const {root, pack} = await fixture(t);
+  const file = path.join(pack,"textures","atlas.json");
+  const atlas = {frames:[{filename:"sprite.png",frame:{x:0,y:0,w:1,h:1}}],meta:{image:"ok.png"}};
+  await fs.writeFile(file, JSON.stringify(atlas));
+  const ok = await validateWorldAssets(root);
+  assert.deepEqual(ok.errors, []);
+  atlas.frames[0].frame.w=2;
+  await fs.writeFile(file,JSON.stringify(atlas));
+  assert.equal((await validateWorldAssets(root)).errors[0].type,"atlas_frame_out_of_bounds");
+  atlas.meta.image="../absent.png";
+  await fs.writeFile(file,JSON.stringify(atlas));
+  assert.equal((await validateWorldAssets(root)).errors[0].type,"missing_resource_reference");
+});
+test("loaded packs exclude disabled assets and distinguish trailing data from damage", async t => {
+  const {root,pack}=await fixture(t);
+  const {launchAssetPacks}=require("../electron/domains/worlds/world-packs.cjs");
+  await fs.mkdir(path.join(pack,"ui"));
+  await fs.writeFile(path.join(pack,"ui","empty.json"),'{"texture":""}');
+  await fs.writeFile(path.join(pack,"textures","tail.png"),Buffer.concat([png,Buffer.alloc(8)]));
+  await fs.writeFile(path.join(root,"world_resource_packs.json"),JSON.stringify([{pack_id:"11111111-1111-4111-8111-111111111111",version:[1,0,0]}]));
+  const off=path.join(root,"resource_packs","off");
+  await fs.mkdir(off);
+  await fs.writeFile(path.join(off,"manifest.json"),(await fs.readFile(path.join(pack,"manifest.json"),"utf8")).replace("11111111","22222222"));
+  await fs.writeFile(path.join(off,"bad.json"),"{");
+  const selected=await launchAssetPacks(root,undefined,[],true);
+  const checked=await validateWorldAssets(root,selected);
+  assert.equal(checked.ok,true);
+  assert.deepEqual(checked.warnings.map(w=>w.type).sort(),["empty_resource_path","png_trailing_data"]);
+  assert.equal((await validateWorldAssets(root)).ok,false);
+  assert.equal((await launchAssetPacks(root,undefined,[{path:off,enabled:true}],true)).length,2);
 });
 test("world asset preflight rejects truncated PNGs and accepts a clean pack", async (t) => {
   const f = await fixture(t);

@@ -33,6 +33,21 @@ test("bbmodel 5.0 uses official Bedrock coordinate and top face conventions", ()
   assert.equal(JSON.stringify(original), snapshot);
 });
 
+test("custom names and sub-tick animation keys survive editor exchange", () => {
+  const data = example();
+  data.bones[0].cubes[0].name = "handle";
+  const clip = data.animations["animation.wave"];
+  clip.bones.root.rotation = {"0.033333":[3,4,5],"0.033334":[1,2,3]};
+  clip.sound_effects = {"0.033333":{effect:"sound.a"}};
+  clip.particle_effects = {"0.033334":{effect:"particle.a"}};
+  const decoded = importProject(exportProject(data));
+  assert.equal(decoded.bones[0].cubes[0].name,"handle");
+  const animation = decoded.animations["animation.wave"];
+  assert.deepEqual(animation.bones.root.rotation,clip.bones.root.rotation);
+  assert.deepEqual(animation.sound_effects,clip.sound_effects);
+  assert.deepEqual(animation.particle_effects,clip.particle_effects);
+});
+
 test("bbmodel 4.10 embedded groups keep original animation axis directions", () => {
   const model = { meta: { format_version: "4.10", model_format: "bedrock", box_uv: true }, name: "old", resolution: { width: 16, height: 16 }, elements: [{ uuid: "cube", type: "cube", from: [-4, 0, 0], to: [0, 4, 4], origin: [0, 0, 0], uv_offset: [0, 0] }], outliner: [{ uuid: "group", name: "body", origin: [0, 0, 0], children: ["cube"] }], animations: [{ name: "animation.old", loop: "once", length: 1, animators: { group: { type: "bone", keyframes: [{ time: 0, channel: "rotation", data_points: [{ x: "10", y: "q.anim_time", z: "30" }] }] } } }] };
   const result = importProject(model);
@@ -53,7 +68,7 @@ test("unsupported features and broken references fail before conversion", () => 
     [m => { m.textures = [{}, {}]; }, /贴图/],
     [m => { m.animations[0].animators.effects = { type: "effect", keyframes: [{ channel: "marker", time: 0, data_points: [{ effect: "spark" }] }] }; }, /效果通道/],
     [m => { Object.values(m.animations[0].animators)[0].keyframes[0].interpolation = "bezier"; }, /贝塞尔.*表达式/],
-    [m => { Object.values(m.animations[0].animators)[0].keyframes[0].time = 0.03; }, /0.05/],
+    [m => { Object.values(m.animations[0].animators)[0].keyframes[0].time = -0.03; }, /时间/],
     [m => { m.elements[1].faces.up.rotation = 45; }, /旋转角度/],
   ]) {
     const model = exportProject(example()); mutate(model);

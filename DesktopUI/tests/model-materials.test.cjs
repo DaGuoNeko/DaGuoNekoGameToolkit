@@ -53,7 +53,8 @@ test("material paths save and reopen locally; export reads only owned files and 
   for(const[name,source]of[["red",red],["blue",blue]])await fs.writeFile(path.join(folder,"textures",name+".png"),Buffer.from(source.split(",")[1],"base64"));
   const library={list:async()=>({mods:[]})},assigned=assignFaceTexture(assignFaceTexture(bones(),["c1"],"","textures/red.png"),["c1"],"south","textures/blue.png");
   const args={path:file,identifier:"geometry.multi",bones:assigned,textureWidth:16,textureHeight:16};
-  await saveGeometry(library,args,null,studio);
+  args.revision=(await readGeometry(library,file,null,studio)).revision;
+  args.revision=(await saveGeometry(library,args,null,studio)).revision;
   const reopened=await readGeometry(library,file,null,studio);assert.equal(reopened.geometries[0].bones[0].cubes[0].uv.south.dgn_texture,"textures/blue.png");
   assert.equal(JSON.parse(await fs.readFile(file,"utf8")).unknown,42);assert.ok(await fs.stat(file+".bak"));
   assert.deepEqual((await listTextures(library,file,null,studio)).textures.map(t=>t.relative).sort(),["textures/blue.png","textures/red.png"]);

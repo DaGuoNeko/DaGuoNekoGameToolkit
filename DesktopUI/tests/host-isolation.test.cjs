@@ -95,15 +95,17 @@ test("isolated Sessions allow different worlds, reject duplicate saves and stop 
   await fs.writeFile(runtime, "fixture");
   await profiles.save(p.project.id, p.revision, { game_executable_path: game });
   const worlds = new WorldLibrary(store, path.join(root, "worlds"));
-  const a = await worlds.create(p.project.id, { name: "A" }),
+  const external = path.join(root, "external");
+  const sourceWorlds = new WorldLibrary(store, path.join(external, "world-library"));
+  const a = await sourceWorlds.create(p.project.id, { name: "A" }),
     b = await worlds.create(p.project.id, { name: "B" });
   const children = [],
     launches = [],
     stops = [];
   const isolation = {
-    prepare: async (id) => ({
+    prepare: async (id, config, launcher, run, allow, library) => ({
       roaming: path.join(root, id),
-      actualWorld: path.join(root, "worlds", id),
+      actualWorld: library.location(id),
       mode: "isolated",
       options: async () => ({ changed: [] }),
       spawn: async (_, __, options) => {
@@ -141,7 +143,7 @@ test("isolated Sessions allow different worlds, reject duplicate saves and stop 
   await store.updateSettings({
     GameWindowSize: { enabled: true, width: 1600, height: 900 },
   });
-  const first = manager.start(p.project.id, a.id);
+  const first = manager.start(p.project.id, a.id, null, { externalDataRoot: external }, sourceWorlds);
   const second = manager.start(p.project.id, b.id);
   assert.deepEqual(manager.state().pendingStarts.map(s => s.phase), ["queued", "queued"]);
   const aid = (await first).selectedSession;
@@ -154,6 +156,11 @@ test("isolated Sessions allow different worlds, reject duplicate saves and stop 
     assert.deepEqual(snapshot.window_style.fixed_size, [1600, 900]);
   }
   const bid = manager.session.id;
+  assert.equal(manager.worlds, worlds);
+  assert.equal(manager.workers[0].session.actualWorldPath, sourceWorlds.location(a.id));
+  assert.equal(manager.workers[1].session.actualWorldPath, worlds.location(b.id));
+  assert.equal(manager.historyWriter(aid).directory, path.join(external,"logs"));
+  assert.equal(manager.historyWriter(bid).directory, manager.archive.directory);
   assert.equal(manager.state().sessions.filter((s) => s.running).length, 2);
   assert(manager.state().sessions.every((s) => s.storageMode === "isolated"));
   assert.notEqual(launches[0].env.APPDATA, launches[1].env.APPDATA);

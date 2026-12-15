@@ -75,6 +75,12 @@ const { testResultsRoot } = require("./fixtures/artifacts.cjs");
     await fs.writeFile(control, "denied", "utf8");
     await page.getByRole("button", { name: "检查更新", exact: true }).click();
     await page.getByText("更新服务请求失败，请检查网络后重试（HTTP 503）", { exact: true }).waitFor();
+    await fs.writeFile(control, "feed-reset", "utf8");
+    await page.getByRole("button", { name: "检查更新", exact: true }).click();
+    await page.waitForFunction(async () => {
+      const state = await window.toolkit.call("update.state");
+      return state.phase === "available" && state.latestVersion === "99.0.0" && state.canDownload && !state.error;
+    });
     await fs.writeFile(control, "reset", "utf8");
     await page.getByRole("button", { name: "检查更新", exact: true }).click();
     await page.getByText("net::ERR_CONNECTION_RESET", { exact: true }).waitFor();
@@ -172,7 +178,7 @@ const { testResultsRoot } = require("./fixtures/artifacts.cjs");
             "deduplication",
             "light/dark",
             "no releases",
-            "public feed errors",
+            "public feed fallback and failure of both sources",
             "project log failure recording and persistence",
             "automatic check errors",
             "untracked IPC errors",

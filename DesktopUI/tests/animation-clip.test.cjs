@@ -2,6 +2,25 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { clipFromBedrock, setRotationKey, setBoneKey, moveBoneKey, moveCurveKey, setKeyMode, setAnimSpan, clearBoneKey, keyTimes, sampleTrack, trackOf, hasExpressions } = require("../src/features/skins/npc-clip.cjs");
 
+test("exact frame edits, interpolation and clearing preserve neighbours and short lengths", () => {
+  const { keyMode } = require("../src/features/skins/npc-clip.cjs");
+  const source = { animation_length: 0.5, loop: false, bones: { body: { rotation: {
+    "0.0333330": { pre:[1,2,3], post:[4,5,6], extra:1 }, "0.05":[7,8,9],
+  } } } };
+  const edited = setRotationKey(source, "body", 0.033333, [2,3,4]);
+  assert.deepEqual(sampleTrack(trackOf(source.bones.body.rotation), 0.033333), [4,5,6]);
+  assert.equal(edited.animation_length,0.5);
+  assert.deepEqual(edited.bones.body.rotation["0.0333330"], {pre:[1,2,3],post:[2,3,4],extra:1});
+  const changed = setKeyMode(edited,"body","rotation",0.033333,"catmullrom");
+  assert.equal(keyMode(changed,"body","rotation",0.033333),"catmullrom");
+  assert.equal(keyMode(changed,"body","rotation",0.05),"linear");
+  assert.deepEqual(changed.bones.body.rotation["0.05"],[7,8,9]);
+  const added = setRotationKey(changed,"body",0.033334,[4,5,6]);
+  assert.deepEqual(keyTimes(added,"body","rotation"),[0.033333,0.033334,0.05]);
+  assert.equal(setRotationKey(added,"body",0.511111,[1,2,3]).animation_length,0.511111);
+  assert.deepEqual(keyTimes(clearBoneKey(added,"body","rotation",0.033333),"body","rotation"),[0.033334,0.05]);
+});
+
 test("bedrock rotation keys become a clip and can be added", () => {
   const animation = setRotationKey({ loop: true, animation_length: 1, bones: {} }, "body", 0.5, [0, 20, 0]);
   assert.deepEqual(animation.bones.body.rotation["0.50"], [0, 20, 0]);

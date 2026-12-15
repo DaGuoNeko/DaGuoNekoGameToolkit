@@ -35,6 +35,21 @@ test("MessagePack rejects truncation and trailing data and preserves unknown ext
   assert.throws(() => decodeMessagePack(Buffer.concat([Buffer.alloc(70, 0x91), Buffer.from([0xc0])])), /嵌套/);
   assert.throws(() => parseNbtRecord(Buffer.from([10, 0, 0, 9, 0, 0, 1, 255, 255, 255, 127])), /长度/);
 });
+test("NetEase lists and external runtime sources count only when explicitly selected",async()=>{
+  const root=artifactPath("netease-scan"), source=path.join(root,"source"), extra=path.join(root,"extra");
+  await worldDataFixture(source);
+  await fs.rename(path.join(source,"world_behavior_packs.json"),path.join(source,"netease_world_behavior_packs.json"));
+  const scan=opts=>scanWorldData({source,dataRoot:root,...opts});
+  const netease=await scan();
+  assert.equal(netease.capabilities.npc.state,"enabled");
+  assert.match(netease.capabilities.npc.basis,/netease_world/);
+  await fs.rename(path.join(source,"behavior_packs"),extra);
+  await fs.writeFile(path.join(source,"netease_world_behavior_packs.json"),"[]");
+  assert.equal((await scan()).capabilities.npc.state,"disabled");
+  const runtime=await scan({packContext:{basis:"运行快照",entries:[extra]}});
+  assert.equal(runtime.capabilities.npc.state,"enabled");
+  assert.match(runtime.capabilities.npc.basis,/运行快照/);
+});
 test("world scan is read-only, exposes business records, evidence and field comparisons", async () => {
   const root = artifactPath("world-data"), a = path.join(root, "a"), b = path.join(root, "b");
   await worldDataFixture(a); await worldDataFixture(b, { changed: true });
