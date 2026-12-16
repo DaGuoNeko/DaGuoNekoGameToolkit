@@ -3,6 +3,8 @@ const { artifactRoot } = require("./fixtures/artifacts.cjs");
 for (const file of [
   "tests/performance-ui.cjs",
   "tests/navigation-polish-ui.cjs",
+  "tests/world-list-ui.cjs",
+  "tests/world-removal-ui.cjs",
   "tests/workspaces-ui.cjs",
   "tests/update-network.cjs",
   "tests/update-ui.cjs",

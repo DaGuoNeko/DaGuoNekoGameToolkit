@@ -82,7 +82,7 @@ protocol.registerSchemesAsPrivileged([
 const store = new WorkspaceStore(dataRoot);
 const activityCenter = new ActivityCenter(dataRoot);
 const reportBackgroundError = ({ method = "background", message, level = "error", details, incident, sessionId, worldId, requestId, code, blockingPid, elapsedMs, phase }) => {
-  activityCenter.event({ method, level, incident, details: { ...details, sessionId, worldId, requestId, code, blockingPid, elapsedMs, phase }, source: "background", message: String(message || "后台操作失败").slice(0, 2000) });
+  activityCenter.event({ method, level, incident, details: { ...details, sessionId, worldId, requestId, code, blockingPid, elapsedMs, phase }, source: "background", message: String(message || "后台操作失败") });
 };
 const { GameProcesses } = require("./domains/game/game-processes.cjs");
 const gameProcesses = new GameProcesses({
@@ -378,7 +378,7 @@ async function dispatch(method, args, source = win) {
         filters: [{ name: "日志文件", extensions: ["log", "txt"] }],
       });
       if (result.canceled || !result.filePath) return false;
-      return activityCenter.export(result.filePath, args);
+      return activityCenter.export(result.filePath, args, app.getVersion());
     }
     case "debug.state":
       return debuggerService.snapshot();
@@ -687,6 +687,25 @@ async function dispatch(method, args, source = win) {
     case "content.scan": {
       return runContentCommand(method, args, { modLibrary, contentIndex, worlds, sessions:launcher, studioRoot: path.join(dataRoot, "model-studio") });
     }
+    case "actions.import": {
+      const selected = await dialog.showOpenDialog(win, {title:"导入动作工程或动画", filters:[{name:"动作 JSON",extensions:["json","jsonc"]}],properties:["openFile"]});
+      if (selected.canceled || !selected.filePaths[0]) return null;
+      return require("./domains/profiles/action-library.cjs").importFile(selected.filePaths[0], args.view);
+    }
+    case "actions.export": {
+      const selected = await dialog.showOpenDialog(win, {title:"选择动作包导出目录",properties:["openDirectory","createDirectory"]});
+      if (selected.canceled || !selected.filePaths[0]) return null;
+      return require("./domains/profiles/action-library.cjs").exportFolder(path.join(dataRoot,"action-studio"),args.revision,selected.filePaths[0]);
+    }
+    case "actions.read":
+    case "actions.save":
+    case "actions.status":
+    case "actions.play":
+    case "actions.stop": {
+      const route = {"actions.read":"read_action_project","actions.save":"save_action_project","actions.status":"client_action_status","actions.play":"play_client_action","actions.stop":"stop_client_action"};
+      const response = await automation.router.call(route[method],args);
+      return JSON.parse(response.content[0].text);
+    }
     case "content.read-layouts":
       return store.readModelLayouts();
     case "content.save-layout":
@@ -926,6 +945,8 @@ async function dispatch(method, args, source = win) {
       return launcher.remove(args.sessionId);
     case "worlds.list":
       return worlds.list(args.projectId, args.includePackChecks === true);
+    case "worlds.reorder":
+      return worlds.reorder(args.worldIds, args.revision);
     case "mcstudio.scan":
       return mcStudio.scan();
     case "mcstudio.import-world": {
@@ -1062,6 +1083,13 @@ async function dispatch(method, args, source = win) {
     case "worlds.copy":
       return worlds.copyCurrent(args.projectId, args.name, args.revision);
     case "worlds.recycle":
+      if (args.worldIds !== undefined) {
+        if (args.worldId !== undefined || args.projectId !== undefined || args.background !== true)
+          throw Error("批量回收需要确认存档列表并在后台执行");
+        return activityCenter.background("worlds.recycle", ({ update }) =>
+          worlds.recycleParallel(args.worldIds, args.confirmed, update, args.revision),
+          { title: "批量移入回收站", message: "正在核对所选存档" });
+      }
       if (args.background === true)
         return activityCenter.background("worlds.recycle", ({ update }) => worlds.recycle(
           args.projectId, args.worldId, args.confirmed === true, { onProgress: update },
@@ -1079,7 +1107,7 @@ async function dispatch(method, args, source = win) {
       return worlds.restore(args.projectId, args.worldId);
     case "worlds.purge":
       if (args.background === true)
-        return activityCenter.background("worlds.purge", ({update}) => worlds.purgeParallel(args.worldIds, args.confirmed, update), { message: "等待永久删除任务开始" });
+        return activityCenter.background("worlds.purge", ({update}) => worlds.purgeParallel(args.worldIds, args.confirmed, update, args.revision), { message: "等待永久删除任务开始" });
       return worlds.purge(args.worldIds, args.confirmed);
     case "worlds.folder": {
       const dir = await worlds.run(() =>
@@ -1151,7 +1179,7 @@ async function dispatch(method, args, source = win) {
       } catch (error) {
         const cancelled = /取消/.test(error.message);
         activityCenter.finish(task.id, cancelled ? "cancelled" : "failed", error.message);
-        if (cancelled) error.activityLogged = true;
+        error.activityLogged = true;
         throw error;
       } finally { clearInterval(timer); }
     }
@@ -1413,7 +1441,8 @@ else {
         "runtime",
       );
       mapPreviewJobs=new MapPreviewJobs(dataRoot,path.join(runtimeRoot,"automation/map-preview-worker.cjs"), { onError: reportBackgroundError, cachePreview: true });
-      worldDataJobs=new MapPreviewJobs(dataRoot,path.join(runtimeRoot,"automation/world-data-worker.cjs"), { onError: reportBackgroundError, label: "世界数据", method: "world-data.scan" });
+      // world-data.scan 由任务结束事件统一记录失败，避免同一次扫描再报后台错误。
+      worldDataJobs=new MapPreviewJobs(dataRoot,path.join(runtimeRoot,"automation/world-data-worker.cjs"), { label: "世界数据", method: "world-data.scan" });
       worldDataStore=new WorldDataStore(path.join(runtimeRoot,"automation/world-data-compute-worker.cjs"), { onError: reportBackgroundError });
       worldDataEdits = new WorldDataEdits(dataRoot, runtimeRoot, {
         guard: async source => {

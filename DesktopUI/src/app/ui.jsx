@@ -1,6 +1,9 @@
 import React, { useEffect, useRef, useState, useId } from "react";
 
 const paths = {
+  grip: <path d="M9 5h.1M15 5h.1M9 12h.1M15 12h.1M9 19h.1M15 19h.1" strokeWidth="3" />,
+  grid: <path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z" />,
+  list: <path d="M3 5h2m4 0h12M3 12h2m4 0h12M3 19h2m4 0h12" />,
   archive: (
     <>
       <rect x="3" y="3" width="18" height="5" rx="1" />

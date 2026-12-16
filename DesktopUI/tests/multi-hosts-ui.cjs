@@ -57,6 +57,7 @@ const { testResultsRoot } = require("./fixtures/artifacts.cjs");
     const orphan = await worlds.create(p.project.id, {
       name: "Missing profile",
     });
+    await require("./fixtures/map-world.cjs").bedrockMap(worlds.location(orphan.id));
     const index = await worlds.read();
     index.worlds.find((w) => w.id === orphan.id).profileId = "removed-profile";
     await worlds.write(index);
@@ -97,6 +98,9 @@ const { testResultsRoot } = require("./fixtures/artifacts.cjs");
       .getByRole("button", { name: "取消", exact: true })
       .click();
     await page.getByRole("button", { name: "返回存档列表", exact: true }).click();
+    const scanCount = () => page.evaluate(async () =>
+      (await window.toolkit.call("activity.snapshot")).tasks.filter(t => t.method === "world-data.scan").length);
+    const beforeQuick = await scanCount();
     const profilesBefore = await page.evaluate(() =>
       window.toolkit.call("profiles.list"),
     );
@@ -125,6 +129,13 @@ const { testResultsRoot } = require("./fixtures/artifacts.cjs");
       (s) => s.worldId === orphan.id,
     );
     assert.equal(quickSession.quickTest, true);
+    assert.equal(await scanCount(), beforeQuick, "快速测试进入概览时不应扫描运行中的存档");
+    const tabs = page.getByRole("navigation", { name: "存档工作区" });
+    await tabs.getByRole("button", { name: "世界数据", exact: true }).click();
+    await page.waitForFunction(async before =>
+      (await window.toolkit.call("activity.snapshot")).tasks.filter(t => t.method === "world-data.scan").length > before,
+    beforeQuick);
+    await tabs.getByRole("button", { name: "概览", exact: true }).click();
     assert.equal(quickSession.profileName, "快速测试（默认参数）");
     const quickConfig = JSON.parse(
       await fs.readFile(
@@ -168,10 +179,12 @@ const { testResultsRoot } = require("./fixtures/artifacts.cjs");
         .isEnabled(),
       true,
     );
+    const beforeStart = await scanCount();
     await card("World B")
       .getByRole("button", { name: "启动此存档", exact: true })
       .click();
     await page.getByText("调试已就绪", { exact: true }).waitFor();
+    assert.equal(await scanCount(), beforeStart, "直接启动时不应并发扫描数据库");
     const switches = page.getByLabel("运行中的存档主机", { exact: true });
     await switches
       .getByRole("button", { name: "World A", exact: true })

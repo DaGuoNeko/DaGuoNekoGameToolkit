@@ -111,9 +111,9 @@ class GameLogs {
         initialized: false,
         finished: false,
       };
-      r.history = new SessionHistory(worker.session.externalDataRoot ? path.join(worker.session.externalDataRoot, "logs", "game") : this.archive.directory, (message) => {
-        r.error = message;
-        this.onError({ method: "game.logs", message });
+      r.history = new SessionHistory(worker.session.externalDataRoot ? path.join(worker.session.externalDataRoot, "logs", "game") : this.archive.directory, (message, level = "error") => {
+        if (level === "error") r.error = message;
+        this.onError({ method: "game.logs", message, level, sessionId: id, worldId: worker.session?.worldId });
       });
       this.records.set(id, r);
     }
@@ -136,6 +136,7 @@ class GameLogs {
       ...(r?.failure ? { failure: {...r.failure}, retryAt:r.retryAt } : {}),
       files: r ? [...r.files.keys()] : [],
       error: r?.error || this.error || "",
+      historyWarning: r?.history.warning || "",
     };
   }
   startupReady(worker, pid) {

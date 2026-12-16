@@ -28,6 +28,7 @@ class SessionHistory {
       { flag: "wx" },
     );
     this.bytes = 0;
+    this.warning = "";
     this.limited = false;
     this.stream = fs.createWriteStream(this.file(metadata.id), {
       flags: "wx",
@@ -42,17 +43,14 @@ class SessionHistory {
     if (!this.stream || this.stream.destroyed || this.limited) return;
     const line = formatLine(entry);
     const bytes = Buffer.byteLength(line);
-    if (
-      this.bytes + bytes > 50 * 1024 * 1024 ||
-      this.stream.writableLength > 4 * 1024 * 1024
-    ) {
+    const full = this.bytes + bytes > 50 * 1024 * 1024;
+    if (full || this.stream.writableLength > 4 * 1024 * 1024) {
       this.limited = true;
-      this.stream.write(
-        "[system] 历史记录达到大小或写入缓冲上限，后续输出仅在实时窗口显示。\n",
-      );
-      this.report(
-        "本次历史日志已达到 50 MB 或写入缓冲上限；实时日志继续显示。",
-      );
+      const reason = full ? "历史日志达到 50 MB 上限" : "历史日志写入缓冲超过 4 MB";
+      const message = reason + "，后续输出仅在实时窗口显示。";
+      this.warning = message;
+      this.stream.write("[system] " + message + "\n");
+      this.report(message, "warning");
       return;
     }
     this.bytes += bytes;

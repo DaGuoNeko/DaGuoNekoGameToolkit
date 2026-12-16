@@ -18,6 +18,7 @@ const { runContentCommand, resolveWorld } = require("../profiles/content-command
 const { importModelBytes, prepareModelProject } = require("../profiles/model-projects.cjs");
 const { readGeometry, readTexture } = require("../profiles/content-files.cjs");
 const { captureEffect } = require("./effect-preview.cjs");
+const { actionNames, dispatchAction } = require("./action-tools.cjs");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const terrainTools = {
   terrain_prepare: "prepare",
@@ -492,6 +493,7 @@ class AutomationRouter {
     finally { if (lockedSession) this.busy.delete(lockedSession); }
   }
   async dispatch(name, args) {
+    if (actionNames.has(name)) return dispatchAction(this, name, args, result);
     if (Object.hasOwn(terrainTools, name) || name === "terrain_status") {
       if (!this.architecture) throw Error("当前实例未提供地形导入");
       if (args.instanceId !== this.instanceId) throw Error("工具箱实例已变化，请重新读取 toolbox_status");
@@ -525,6 +527,7 @@ class AutomationRouter {
             readiness: "layered_observation",
             capture: {backend:"windows_graphics_capture",originalResolution:true,frameTimestamp:true},
             effectPreview: { skin:true, model:true, texture:true, animation:true, controller:true, toolboxWindow:true, gameValidated:false },
+            actionDesign: { format:1, views:["first","third"], capture:true, clientRequiresPack:true },
             autoJoin: !!this.joiner,
             isolatedWorldHosts:
               !!this.sessions.isolation &&

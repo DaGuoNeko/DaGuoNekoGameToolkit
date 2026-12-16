@@ -698,9 +698,9 @@ class Launcher extends EventEmitter {
     this.historyError = "";
     this.history = new SessionHistory(
       options.historyDirectory || path.join(path.dirname(store.file), "logs"),
-      (message) => {
-        this.historyError = message;
-        this.onError({ method: "logs.history", message });
+      (message, level = "error") => {
+        if (level === "error") this.historyError = message;
+        this.onError({ method: "logs.history", message, level, sessionId: this.session?.id });
         this.publish();
       },
     );
@@ -722,6 +722,7 @@ class Launcher extends EventEmitter {
       starting: this.starting,
       stopping: !!this.stopping,
       historyError: this.historyError,
+      historyWarning: this.history.warning || "",
     };
   }
   publish() {

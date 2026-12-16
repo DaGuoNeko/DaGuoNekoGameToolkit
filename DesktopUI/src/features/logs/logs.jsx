@@ -37,6 +37,9 @@ export function LogsPage({ receive, stop, busy, report }) {
   const { selectionLocked } = useDebugSession();
   const [channel, setChannel] = useWorkspaceState("logs-channel", "script");
   const [gameView, setGameView] = useState(null);
+  const historyWarning = channel === "game"
+    ? (gameView?.sessionId === state.session?.id ? gameView?.historyWarning : "")
+    : state.historyWarning;
   const channelName = channel === "game" ? "游戏调试日志" : "脚本日志";
   const receiveGame = (value) =>
     setGameView((old) =>
@@ -104,6 +107,8 @@ export function LogsPage({ receive, stop, busy, report }) {
   );
   const result = queryResult?.key === queryKey ? queryResult : null;
   const loading = useArchive && !!archiveId && !result;
+  // 搜索词防抖期间屏幕上仍是上一份结果，不能用它的行号翻页。
+  const pagingPending = search !== queryText || loading || queryBusy;
   useEffect(() => {
     const timer = setTimeout(() => setQueryText(search), 250);
     return () => clearTimeout(timer);
@@ -510,7 +515,7 @@ export function LogsPage({ receive, stop, busy, report }) {
         {useArchive && (
           <>
             <Button
-              disabled={queryBusy || !result?.hasOlder}
+              disabled={pagingPending || !result?.hasOlder}
               onClick={() =>
                 setPages({
                   key: baseKey,
@@ -521,7 +526,7 @@ export function LogsPage({ receive, stop, busy, report }) {
               更早记录
             </Button>
             <Button
-              disabled={queryBusy || !cursors.length}
+              disabled={pagingPending || !cursors.length}
               onClick={() =>
                 setPages({ key: baseKey, cursors: cursors.slice(0, -1) })
               }
@@ -529,7 +534,7 @@ export function LogsPage({ receive, stop, busy, report }) {
               较新记录
             </Button>
             <Button
-              disabled={queryBusy}
+              disabled={pagingPending}
               onClick={() => setQueryRefresh((n) => n + 1)}
             >
               刷新结果
@@ -598,6 +603,7 @@ export function LogsPage({ receive, stop, busy, report }) {
       <ErrorBox>
         {channel === "game" ? gameView?.error : state.historyError}
       </ErrorBox>
+      {!historyId && historyWarning && <p role="status" className="muted">{historyWarning}</p>}
       {channel === "game" && !historyId && (
         <p className="muted" role="status" title={gameView?.files?.join("\n")}>
           {useArchive

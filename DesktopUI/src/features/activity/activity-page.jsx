@@ -39,7 +39,7 @@ export function ActivityPage({ projects = [] }) {
     {task.details?.results?.length > 0 && <details>
       <summary>逐项结果（{task.details.results.length}）</summary>
       <div style={{maxHeight:200,overflow:"auto",overflowWrap:"anywhere"}}>
-        {task.details.results.map(row => <p key={row.worldId}>{row.worldId} · {row.status==="deleted" ? "已删除" :
+        {task.details.results.map(row => <p key={row.worldId} title={row.worldId}>{row.name || row.worldId} · {row.status==="recycled" ? "已移入回收站" : row.status==="deleted" ? "已删除" :
           row.status==="blocked" ? "占用" : "失败"} {row.message}</p>)}
       </div>
     </details>}

@@ -147,7 +147,12 @@ async function scanWorldData({ source, dataRoot, scope = "all", packContext, reu
   };
   parseMany(format === "java" ? zlib.gunzipSync(level, { maxOutputLength: MAX_BYTES }) : level.subarray(8), "level.dat", "world", null, { little: format !== "java" });
   if (format === "bedrock") {
-    const db = await Database.open(path.join(root, "db"), { readOnly: true, createIfMissing: false });
+    const db = await Database.open(path.join(root, "db"), { readOnly: true, createIfMissing: false }).catch(error => {
+      // 部分来源的 CURRENT 不是可读文件名，底层异常会直接拼入二进制内容。
+      if (/^CURRENT (names |is empty)/.test(error.message))
+        throw Error("无法读取存档数据库，db/CURRENT 内容无效或指向的清单缺失。请保存退出游戏后检查存档是否完整、格式是否受支持。");
+      throw error;
+    });
     try {
       for (const key of db.keys()) {
         if (truncated) break;

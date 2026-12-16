@@ -19,6 +19,15 @@ const { WorldLibrary } = require("../electron/domains/worlds/worlds.cjs");
     const errors = []; page.on("pageerror", e => errors.push(e.message));
     const ipc = (method, args = {}) => page.evaluate(({ method, args }) => window.toolkit.call(method, args), { method, args });
     await assert.rejects(ipc("world-data.scan", { source, requestId: "unselected-data" }), /选择|授权/);
+    const failure = await ipc("activity.snapshot");
+    const scanErrors = failure.events.filter(event => event.method === "world-data.scan" && event.level === "error");
+    assert.equal(scanErrors.length, 1);
+    assert.equal(scanErrors[0].repeatCount, 1);
+    assert(failure.tasks.some(task => task.status === "failed" && task.id === scanErrors[0].operationId));
+    const logFile = path.join(root, "project-activity.log");
+    await app.evaluate(({ dialog }, filePath) => { dialog.showSaveDialog = async () => ({ canceled: false, filePath }); }, logFile);
+    await ipc("activity.export");
+    assert((await fs.readFile(logFile, "utf8")).includes("导出时工具箱版本 " + (await ipc("bootstrap")).version));
     const initialProfiles = await ipc("profiles.list");
     await app.evaluate(({ dialog, BrowserWindow }, source) => {
       BrowserWindow.getAllWindows()[0].webContents.setBackgroundThrottling(false);

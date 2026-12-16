@@ -87,6 +87,7 @@ function tool(
   };
 }
 const tools = [
+  ...require("./action-schema.cjs").actionTools(tool, text, target, operation),
   tool("capture_skin_preview", "截取已保存皮肤的三维预览。可指定 list_skin_targets 中的动作名和秒数，或用 textureSlot 对照内置槽位贴图。每次展示一个槽位，不模拟游戏材质叠加。", { ...previewView, id: text(160), animation: text(128), time: previewTime.time, textureSlot:text(80) }, ["id"], true),
   tool("capture_model_preview", "截取已保存模型及分面贴图的效果图。texturePath 可指定默认贴图，省略时未绑定面显示无贴图材质；view=four 为顶/透视/前/右。包含来源摘要，不读取编辑器未保存草稿。", previewModel, ["path", "identifier"], true),
   tool("capture_texture_preview", "截取已保存 PNG 的合成效果；同时提供 modelPath 和 identifier 可叠加该模型的 UV 轮廓，保留透明度。", { ...previewSize, path: text(4096), worldId: text(), modelPath: text(4096), identifier: text(128) }, ["path"], true),

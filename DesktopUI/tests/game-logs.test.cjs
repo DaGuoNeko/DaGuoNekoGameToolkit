@@ -52,6 +52,24 @@ async function fixture(t) {
   for (const name of names) await fs.writeFile(path.join(directory, name), "");
   return { root, directory, workers, names, logs, queries: () => queries };
 }
+test("game history limit keeps live capture running and the warning scoped to its session", async t => {
+  const { logs, workers } = await fixture(t);
+  const events = [];
+  logs.onError = event => events.push(event);
+  await logs.tick();
+  const record = logs.record(workers[0]);
+  record.history.bytes = 50 * 1024 * 1024;
+  logs.append(record, "content", "archiving limited");
+  logs.append(record, "content", "still live");
+  await logs.tick();
+  assert.equal(events.length, 1);
+  assert.equal(events[0].level, "warning");
+  assert.equal(events[0].sessionId, record.id);
+  assert.equal(logs.snapshot(record.id).error, "");
+  assert.match(logs.snapshot(record.id).historyWarning, /50 MB/);
+  assert.equal(logs.snapshot(workers[1].session.id).historyWarning, "");
+  assert(logs.snapshot(record.id).logs.some(line => line.text === "still live"));
+});
 test("native logs follow exact process files, split UTF-8 safely and isolate clients/history/clear", async (t) => {
   const f = await fixture(t);
   const first = path.join(f.directory, f.names[0]),

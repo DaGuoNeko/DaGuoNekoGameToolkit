@@ -66,6 +66,21 @@ async function fixture(t) {
   });
   return { root, history, id };
 }
+
+test("session history reports the actual limit only once as a warning", () => {
+  for (const full of [true, false]) {
+    const reports = [], lines = [];
+    const history = new SessionHistory("unused", (...args) => reports.push(args));
+    history.stream = { writableLength: full ? 0 : 4 * 1024 * 1024 + 1, write: line => lines.push(line) };
+    history.bytes = full ? 50 * 1024 * 1024 : 0;
+    history.append({ text: "first" });
+    history.append({ text: "second" });
+    assert.equal(reports.length, 1);
+    assert.equal(reports[0][1], "warning");
+    assert.match(reports[0][0], full ? /50 MB/ : /4 MB/);
+    assert.deepEqual(lines, ["[system] " + reports[0][0] + "\n"]);
+  }
+});
 test("full-archive search finds screenshot errors before last 2000 records and filters before applying the display cap", async (t) => {
   const { history, id } = await fixture(t);
   const messages = [

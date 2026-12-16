@@ -36,6 +36,32 @@ test("activity center completes unknown progress and exports backend log lines",
   assert.match(await fs.readFile(target, "utf8"), /\[task\] \[success\] worlds\.recycle/);
 });
 
+test("preflight reports keep counts without packing filenames into the journal or re-exporting legacy details", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "dgn-activity-preflight-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const center = new ActivityCenter(root);
+  const marker = "WORLD_ASSET_PREFLIGHT_FAILED：";
+  const errors = [{ file: "private-test-path.png" }];
+  await fs.mkdir(center.directory, { recursive: true });
+  const event = { id: "old", method: "launch.start", message: marker + JSON.stringify({ errors, warnings: [] }) };
+  await fs.writeFile(center.file, JSON.stringify({ kind: "event", event }) + "\n");
+  await center.load();
+  assert.match(center.events[0].message, /1 项错误/);
+  const payload = JSON.stringify({ errorCount: 33, warningCount: 2, errors });
+  center.event({ method: "launch.start", message: "失败：launch.start：" + marker + payload });
+  center.event({ method: "mcp.launch_world", source: "background", message: marker + payload.slice(0, -1) });
+  const task = center.start("world-data.scan");
+  center.finish(task.id, "failed", "扫描异常");
+  const target = path.join(root, "project.log");
+  await center.export(target, {}, "1.2.3");
+  const output = await fs.readFile(target, "utf8");
+  assert.match(output, /导出时工具箱版本 1\.2\.3/);
+  assert.match(output, /33 项错误，2 项提示/);
+  assert.match(output, /mcp\.launch_world 资源预检未通过/);
+  assert.doesNotMatch(output, /private-test-path|扫描异常 \| 扫描异常/);
+  assert.doesNotMatch((await fs.readFile(center.file, "utf8")).split("\n").slice(1).join("\n"), /private-test-path/);
+});
+
 test("activity center folds repeated errors and compacts its journal", async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "dgn-activity-fold-"));
   t.after(() => fs.rm(root, { recursive: true, force: true }));

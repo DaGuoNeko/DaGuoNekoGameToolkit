@@ -9,7 +9,7 @@ import { ArchitectureImport } from "./architecture-import.jsx";
 import { AssetReport } from "./asset-report.jsx";
 const noMarkers = [];
 
-export function WorldWorkspace({ world, worlds, initialTab = "overview", request, overview, actions, primaryAction, onBack, onSettings, onChanged, onImport, running, onActivity, onBrowseContent }) {
+export function WorldWorkspace({ world, worlds, initialTab = "overview", request, overview, actions, primaryAction, onBack, onSettings, onChanged, onImport, running, deferPreload, onActivity, onBrowseContent }) {
   const scope = world?.id || "external";
   const [tab, setTab] = useWorkspaceState("world-workspace:" + scope, initialTab);
   const [external, setExternal] = useWorkspaceState("external-world", { source: "", worldId: "" });
@@ -20,7 +20,12 @@ export function WorldWorkspace({ world, worlds, initialTab = "overview", request
   const [terrain, setTerrain] = useWorkspaceState("world-terrain:" + scope, null);
   useEffect(() => { if (request?.tab) { setTab(request.tab); setTerrain(null); } }, [request?.id]);
   const source = world ? { source: world.path, worldId: world.id } : external;
-  const dataLoad = useWorldData({ ...source, snapshot, onSnapshot: setSnapshot, observe: tab === "data" && !terrain, enabled: !world || world.ready !== false && world.present !== false && !world.deleted });
+  // 启动时游戏会改写数据库，等用户进入数据或地图页再读，其他存档仍可预加载。
+  const readRequested = !terrain && (tab === "data" || tab === "map");
+  const dataLoad = useWorldData({
+    ...source, snapshot, onSnapshot: setSnapshot, observe: tab === "data" && !terrain,
+    enabled: !world || (world.ready !== false && world.present !== false && !world.deleted && (!deferPreload || readRequested)),
+  });
   const data = dataLoad.data;
   const tabs = world ? [["overview", "概览"], ["map", "地图"], ["data", "世界数据"], ["packs", "模组"], ["assets", "资源诊断"], ["settings", "设置"]] : [["map", "地图"], ["data", "世界数据"]];
   const navigate = next => { setTerrain(null); setTab(next); };

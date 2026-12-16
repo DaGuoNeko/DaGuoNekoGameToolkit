@@ -1,3 +1,4 @@
+import { actionImage } from "../actions/action-scene.js";
 import * as THREE from "three";
 import { SkinViewer } from "skinview3d";
 import { buildModel, applyClip, npcModelFor, npcSlotTexture, npcClipsFor, boxFaces, faceRect } from "../skins/npc-model-view.jsx";
@@ -220,7 +221,7 @@ async function renderModel(input) {
 (async () => {
   try {
     const input = await window.effectPreview.input();
-    const result = input.kind === "texture" ? await renderTexture(input) : await renderModel(input);
+    const result = input.kind === "action" ? actionImage(input) : input.kind === "texture" ? await renderTexture(input) : await renderModel(input);
     await window.effectPreview.result(result);
   } catch (error) { await window.effectPreview.result({ error: error.message || String(error) }); }
 })();

@@ -93,7 +93,8 @@
 }
 .log-line {
   content-visibility: auto;
-  contain-intrinsic-size: auto 28px;
+  /* 未渲染的行先按实际行高占位，首次显示后沿用测量值。 */
+  contain-intrinsic-block-size: auto 1lh;
 }
 .log-line > span {
   flex: 1;

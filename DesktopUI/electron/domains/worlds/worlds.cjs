@@ -331,9 +331,10 @@ class WorldLibrary {
         data = await this.read();
       const worlds = [];
       for (const w of data.worlds.filter((w) => this.owns(w, project))) {
+        let info;
         try {
-          const info = await this.inspect(w),
-            packPlan =
+          info = await this.inspect(w);
+          const packPlan =
               includePackChecks && info.ready && w.embeddedPacks === undefined
                 ? await inspectWorldPacks(info.path)
                 : w.embeddedPacks,
@@ -354,11 +355,36 @@ class WorldLibrary {
             ...w,
             path: w.linkedPath || this.location(w.id),
             deleted: !!w.deletedAt,
+            ...info,
+            // 目录检查通过后，模组预检失败仍可回收。执行时照常复核占用与路径。
+            packCheckFailed: !!info,
             error: e.message,
           });
         }
       }
-      return { root: this.root, worlds };
+      return { root: this.root, worlds, revision: data._revision };
+  }
+  reorder(worldIds, expectedRevision) {
+    return this.run(async () => {
+      const data = await this.read();
+      if (!expectedRevision || expectedRevision !== data._revision)
+        throw Error("存档索引已变化，未保存排序。请刷新后重试。");
+      if (!Array.isArray(worldIds) || worldIds.length < 2 || worldIds.length > data.worlds.length)
+        throw Error("存档排序清单无效");
+      const ids = new Set(worldIds);
+      const visible = data.worlds.filter(w => ids.has(w.id));
+      if (visible.length !== worldIds.length ||
+          visible.some(w => !!w.deletedAt !== !!visible[0].deletedAt))
+        throw Error("存档排序清单包含重复、未知或不同分类的存档");
+      if (visible.some((w, i) => w.id !== worldIds[i])) {
+        // 仅交换可见项所在的位置。复用索引中的原记录，保留隐藏项和未知字段。
+        const records = new Map(visible.map(w => [w.id, w]));
+        let next = 0;
+        data.worlds = data.worlds.map(w => ids.has(w.id) ? records.get(worldIds[next++]) : w);
+        await this.write(data);
+      }
+      return { revision: data._revision };
+    });
   }
   create(projectId, options) {
     return this.run(async () => {
@@ -530,25 +556,37 @@ class WorldLibrary {
       return true;
     });
   }
-  validatePurgeIds(ids, confirmed) {
-    if (confirmed !== true) throw Error("请先确认永久删除存档，此操作不可恢复");
+  validateRemovalIds(ids, confirmed, permanent) {
+    if (confirmed !== true) throw Error(permanent ? "请先确认永久删除存档，此操作不可恢复" : "请先确认删除存档");
     if (!Array.isArray(ids) || !ids.length || ids.length > 10000 ||
         ids.some(id => typeof id !== "string" || !ID.test(id)) || new Set(ids).size !== ids.length)
       throw Error("无效的待删除存档列表");
   }
-  async purgeParallel(ids, confirmed, update = () => {}) {
-    this.validatePurgeIds(ids, confirmed);
+  async recycleParallel(ids, confirmed, update, revision) {
+    this.validateRemovalIds(ids, confirmed, false);
+    return this.removeBatch(ids, update, revision, "recycled", id => this.recycle(null, id, confirmed));
+  }
+  async purgeParallel(ids, confirmed, update, revision) {
+    this.validateRemovalIds(ids, confirmed, true);
+    return this.removeBatch(ids, update, revision, "deleted", id => this.purge([id], confirmed));
+  }
+  async removeBatch(ids, update = () => {}, revision, status, remove) {
+    const snapshot = await this.read();
+    if (revision !== undefined && snapshot._revision !== revision)
+      throw Error("存档列表已变化，请刷新后重新确认所选存档");
+    const names = new Map(snapshot.worlds.map(w => [w.id, w.name]));
+    const recycling = status === "recycled";
     const results = new Array(ids.length);
     let cursor = 0, completed = 0;
     const next = async () => {
       while (cursor < ids.length) {
         const index = cursor++, id = ids[index];
         try {
-          await this.purge([id], confirmed);
-          results[index] = { worldId: id, status: "deleted" };
+          await remove(id);
+          results[index] = { worldId: id, name: names.get(id), status };
         } catch (error) {
           const { code, blockingPid, blockingSessionId, blockingWorldId, message } = error;
-          results[index] = { worldId: id, status: code === "WORLD_BUSY" ? "blocked" : "failed",
+          results[index] = { worldId: id, name: names.get(id), status: code === "WORLD_BUSY" ? "blocked" : "failed",
             code, blockingPid, blockingSessionId, blockingWorldId, message };
         }
         completed++;
@@ -557,20 +595,20 @@ class WorldLibrary {
       }
     };
     await Promise.all(Array.from({length:Math.min(ids.length,4)}, next));
-    const failed = results.filter(item => item.status !== "deleted");
+    const failed = results.filter(item => item.status !== status);
     const deleted = results.length - failed.length;
     if (failed.length) {
       const first = failed.find(item => item.status === "failed") || failed[0];
-      throw Object.assign(Error("已永久删除 " + deleted + " 个，未完成 " + failed.length + " 个。" +
-        failed.slice(0, 3).map(item => item.worldId + " " + item.message).join("；")), {
+      throw Object.assign(Error((recycling ? "已移入回收站 " : "已永久删除 ") + deleted + " 个，未完成 " + failed.length + " 个。" +
+        failed.slice(0, 3).map(item => (item.name || item.worldId) + " " + item.message).join("；")), {
         code: first.code, worldId: first.worldId, blockingPid: first.blockingPid,
         blockingSessionId: first.blockingSessionId, blockingWorldId: first.blockingWorldId, results,
       });
     }
-    return { deleted, results };
+    return recycling ? { recycled: deleted, results } : { deleted, results };
   }
   async purge(ids, confirmed, expectedName) {
-    this.validatePurgeIds(ids, confirmed);
+    this.validateRemovalIds(ids, confirmed, true);
     const ordered = [...ids].sort();
     const lock = index => index === ordered.length ? this.purgeLocked(ids, expectedName) :
       this.withWorldLock(ordered[index], () => lock(index + 1));

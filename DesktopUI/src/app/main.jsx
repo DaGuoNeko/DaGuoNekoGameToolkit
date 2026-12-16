@@ -29,6 +29,7 @@ import { WindowSizeSettings } from "../features/settings/window-size-settings.js
 import { ProfilesPage } from "../features/profiles/profiles-page.jsx";
 import { ContentBrowserV2, ModWorkspacePage } from "../features/mods/mod-library.jsx";
 import { ModelStudioPage } from "../features/mods/model-studio-page.jsx";
+import { ActionStudio } from "../features/actions/action-studio.jsx";
 import { modKey, withoutMod, removeModJson } from "../../shared/mod-removal.cjs";
 import { ReloadSettings } from "../features/settings/reload-settings.jsx";
 import { GameOptionsPage } from "../features/settings/game-options.jsx";
@@ -147,6 +148,7 @@ function App() {
   profileDraft.current = { snapshot, form, raw };
   const confirming = useRef(false);
   const [savingIsolation, setSavingIsolation] = useState(false);
+  const [actionDirty, setActionDirty] = useState(false);
   const dirty =
     !!snapshot &&
     !snapshot.missing &&
@@ -277,9 +279,9 @@ function App() {
   }, []);
   useEffect(() => {
     api("window.dirty", {
-      dirty: dirty || inspectorDirty || gameOptionsDirty || uiEditorDirty,
+      dirty: dirty || inspectorDirty || gameOptionsDirty || uiEditorDirty || actionDirty,
     }).catch(report);
-  }, [dirty, inspectorDirty, gameOptionsDirty, uiEditorDirty]);
+  }, [dirty, inspectorDirty, gameOptionsDirty, uiEditorDirty, actionDirty]);
   useEffect(() => {
     if (!notice) return;
     const timer = setTimeout(() => setNotice(""), 4500);
@@ -617,7 +619,7 @@ function App() {
               ? "tracy-main"
               : page === "ui-editor"
                 ? "editor-main"
-                : page === "model-studio"
+                : page === "model-studio" || page === "action-studio"
                   ? "model-main"
                 : page === "ui-debug"
                   ? "inspector-main"
@@ -753,6 +755,7 @@ function App() {
             {page === "mods" && <ModWorkspacePage onRemoved={removedMod} onOpenContent={request => { setModWorkspaceRequest({ returnTo: "mods", ...request }); go("mod-content"); }} />}
             {page === "mod-content" && <ContentBrowserV2 key={(modWorkspaceRequest?.worldId || "global") + ":" + (modWorkspaceRequest?.packId || "") + ":" + (modWorkspaceRequest?.sourceId || "")} request={modWorkspaceRequest} onManage={() => { const back = modWorkspaceRequest?.returnTo || "mods"; setModWorkspaceRequest(null); go(back); }} onEditModel={asset => { setModelRequest({ path: asset.path, identifier: asset.identifier, label: asset.displayName || asset.label, worldId: modWorkspaceRequest?.worldId }); go("model-studio"); }} />}
             {page === "model-studio" && <ModelStudioPage request={modelRequest} onLeave={() => setModelRequest(null)} onBack={() => { setModelRequest(null); go("mod-content"); }} />}
+            {page === "action-studio" && <ActionStudio onDirty={setActionDirty} />}
             {page === "debug" && (
               <DebugPage
                 key="code"

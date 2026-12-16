@@ -35,6 +35,18 @@
 
 模组内容、模型和 NPC 皮肤调用与界面相同的服务。`read_content` 用 `view=entries` 或 `view=files` 分页，`limit` 最多 100。几何、贴图和动画的路径必须来自这些列表或 `list_models`。贴图和皮肤图片以 MCP image 返回；保存贴图时提交 `data:image/png;base64,` 加图片数据，并带上 `revision`。新建模型只写入工具箱草稿目录。写入需要 `confirmed=true`，同一次重试复用 `requestId`。结果过大时明确拒绝。
 
+## 动作设计
+
+`list_actions` 返回动作 ID、可选轨道、插值和手持类型。`read_action_project` 返回当前 `revision` 与完整 `project`，首次读取使用内置模板。用 `import_action_project` 传入内嵌 `source` 与可选 `view`（auto、first、third），返回转换结果和警告。按需要把结果合并进已有工程并确保 ID 与非空关联名唯一。
+
+`save_action_project` 保存完整工程，需要 `instanceId`、独立的 `requestId`、`confirmed: true`、读取的 `revision` 和 `project`。同一次重试沿用原请求 ID。版本不符先重新读取。`export_action_project` 按 revision 返回 files，相对路径对应 UTF-8 文件内容。工程最多 100 个动作、12000 帧、512 KB，每动作最多 128 个事件，时长 0.05–60 秒，速度 0.1–4 倍。
+
+轨道使用 `third.rightArm.rotation`、`first.leftItem.position`、`camera.offset` 等键。每帧为 [秒, X, Y, Z]，`camera.fov` 为 [秒, 度数增量]，时间严格递增。手持设置位于 hands，关联名 binding、跟随开关 follow、插值 easing、事件 events 均随工程保存。
+
+`sample_action` 和 `capture_action_preview` 需要 revision、actionId 和 time，可指定 baseFov。前者返回姿势与该时刻的事件，后者返回 PNG 和元数据，支持 view 为 both、first 或 third。截取已保存数据，不读取编辑器草稿。
+
+`play_client_action`、`stop_client_action`、`client_action_status` 均要求从 list_clients 核对 sessionId、generation 和 worldId。播放、停止另需 instanceId、requestId 与 confirmed，播放还需 actionId 和 revision。目标要启用导出的同版动作包，状态中的 following 与 nativeHeld 表示是否跟随外部动作、是否实际写入原生手持参数。超时或回执不明先读状态，禁止自动重放。
+
 ## 效果图与编辑器截图
 
 以下工具直接返回 MCP PNG image 和来源说明，不写回模型、皮肤或存档，也不切换当前页面：

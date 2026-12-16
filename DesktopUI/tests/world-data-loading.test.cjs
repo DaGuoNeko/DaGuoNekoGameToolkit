@@ -4,6 +4,19 @@ const { artifactPath } = require("./fixtures/artifacts.cjs");
 const { scanWorldData } = require("../electron/domains/worlds/world-data.cjs");
 const { queryWorldData } = require("../shared/world-data-model.cjs");
 const { WorldDataStore } = require("../electron/domains/worlds/world-data-store.cjs");
+test("a broken CURRENT reports a readable error without leaking its bytes or changing the source", async () => {
+  const source = artifactPath("bad-current");
+  await worldDataFixture(source);
+  const current = path.join(source, "db", "CURRENT");
+  const bytes = Buffer.from("bad-manifest-\u0001\u0017\n");
+  await fs.writeFile(current, bytes);
+  await assert.rejects(scanWorldData({ source }), error => {
+    assert.match(error.message, /CURRENT.*清单/);
+    assert.doesNotMatch(error.message, /bad-manifest|[\x00-\x1f]/);
+    return true;
+  });
+  assert.deepEqual(await fs.readFile(current), bytes);
+});
 test("unchanged directory reuses a fingerprint without decoding, scope and source changes invalidate it", async t => {
   const source = artifactPath("world"); await worldDataFixture(source);
   const args = { source, dataRoot: artifactPath("scratch"), scope: "gameplay" };

@@ -3,7 +3,7 @@ import "./workspaces.css";
 
 export const workspaces = [
   { id: "launch", label: "存档", icon: "archive", group: "资源", pages: [["launch", "存档库"]] },
-  { id: "mods", label: "模组与资源", icon: "cube", group: "资源", pages: [["mods", "模组与内容"], ["ui-editor", "UI 编辑器"], ["skins", "NPC皮肤"], ["model-studio", "模型制作"]] },
+  { id: "mods", label: "模组与资源", icon: "cube", group: "资源", pages: [["mods", "模组与内容"], ["ui-editor", "UI 编辑器"], ["skins", "NPC皮肤"], ["model-studio", "模型制作"], ["action-studio", "动作设计"]] },
   { id: "mod-content", label: "模组内容", icon: "cube", pages: [["mod-content", "模组内容"]] },
   { id: "config", label: "启动配置", icon: "launch-profile", group: "资源", pages: [["config", "启动配置"]] },
   { id: "logs", label: "运行与调试", icon: "bug", group: "运行", pages: [["runtime", "控制台"], ["logs", "运行日志"], ["debug", "代码与函数"], ["ui-debug", "UI 调试器"], ["tracy", "性能"]] },

@@ -34,6 +34,34 @@ async function setup(t) {
   });
   return { root, project, store, id, worlds, flags };
 }
+test("world order survives reopening and only replaces visible slots, with revision and backup protection", async t => {
+  const { worlds, id, store, flags } = await setup(t);
+  const create = name => worlds.create(id, { name });
+  const a = await create("A"), hidden = await create("Hidden"), b = await create("B");
+  const trash = await create("Trash"), c = await create("C");
+  await worlds.recycle(null, trash.id, true);
+  await worlds.commit(data => { data.worlds[0].future = { preserved: true }; });
+  const before = await fs.readFile(worlds.file, "utf8");
+  const { revision } = await worlds.list();
+  const order = [c.id, a.id, b.id];
+  flags.game = true;
+  const saved = await worlds.reorder(order, revision);
+  assert.notEqual(saved.revision, revision);
+  assert.equal(await fs.readFile(worlds.file + ".bak", "utf8"), before);
+  const reopened = new WorldLibrary(store, worlds.worldsRoot);
+  const result = await reopened.list();
+  assert.deepEqual(result.worlds.map(w => w.id), [c.id, hidden.id, a.id, trash.id, b.id]);
+  assert.deepEqual(result.worlds[2].future, { preserved: true });
+  assert.equal(result.revision, saved.revision);
+  assert.deepEqual(await reopened.reorder(order, saved.revision), saved);
+  assert.equal(await fs.readFile(worlds.file + ".bak", "utf8"), before);
+  await assert.rejects(reopened.reorder([a.id, c.id], revision), /索引已变化/);
+  for (const invalid of [null, [], [a.id], [a.id, a.id], [a.id, "unknown"], [b.id, trash.id]])
+    await assert.rejects(reopened.reorder(invalid, saved.revision), /排序清单/);
+  assert.equal((await reopened.list()).revision, saved.revision);
+  await assert.rejects(fs.stat(worlds.location(a.id)), { code: "ENOENT" });
+});
+
 test("world cards are isolated by project and selection preserves JSONC and unknown config fields", async (t) => {
   const { root, store, id, worlds } = await setup(t);
   assert.deepEqual((await worlds.list(id)).worlds, []);
@@ -222,6 +250,27 @@ test("purging a large save releases the registry while keeping its world locked"
     assert.ok(worlds.find(data,null,b.id).deletedAt);
   } finally {clearTimeout(timeout); release(); await first; mock.mock.restore();}
   assert.deepEqual((await worlds.read()).worlds.map(item=>item.id),[b.id]);
+});
+
+test("batch recycle protects confirmation, stale selections and active saves while reporting each result", async t => {
+  const { id, worlds } = await setup(t);
+  const a = await worlds.create(id, { name: "active" }), b = await worlds.create(id, { name: "idle" });
+  const ids = [a.id, b.id];
+  const { revision } = await worlds.list();
+  await assert.rejects(worlds.recycleParallel(ids, false), /确认/);
+  await assert.rejects(worlds.recycleParallel([a.id, a.id], true), /无效/);
+  await assert.rejects(worlds.recycleParallel(ids, true, undefined, "stale"), /重新确认/);
+  assert.equal((await worlds.list()).revision, revision);
+  worlds.mutationGuard = async targets => {
+    if (targets.includes(a.id)) throw Object.assign(Error("busy"), { code: "WORLD_BUSY", blockingPid: 123 });
+  };
+  await assert.rejects(worlds.recycleParallel(ids, true, undefined, revision), error => {
+    assert.equal(error.blockingPid, 123);
+    assert.deepEqual(error.results.map(x => x.status), ["blocked", "recycled"]);
+    assert.match(error.message, /active/);
+    return true;
+  });
+  assert.deepEqual((await worlds.list()).worlds.map(w => w.deleted), [false, true]);
 });
 
 test("batch purge waits for every result and preserves the blocker", async t => {

@@ -7,7 +7,7 @@ const tracked = new Set([
   "settings.update", "project.save", "projects.add", "projects.remove", "projects.relocate", "project.backup", "profiles.create", "profiles.rename", "profiles.remove",
   "ui-editor.save", "ui-editor.save-as", "game-options.save",
   "mods.save", "mods.remove", "mods.import-profiles", "mods.add-directories",
-  "worlds.create", "worlds.update", "worlds.import", "worlds.rename", "worlds.recycle",
+  "worlds.create", "worlds.update", "worlds.import", "worlds.rename", "worlds.reorder", "worlds.recycle",
   "worlds.restore", "worlds.purge", "worlds.sync-pack-versions", "worlds.rebind-pack-uuids",
   "worlds.edit-pack", "worlds.copy", "worlds.select", "launch.start", "launch.quick", "launch.blank", "launch.joined",
   "launch.stop", "debug.reload", "debug.restartLatest", "debug.execute", "world-actions.run",
@@ -24,6 +24,22 @@ function label(method) {
     "architecture.prepare": "准备地形导入", "architecture.paste": "写入地形导入",
     "worlds.clone": "复制存档",
   }[method] || method;
+}
+
+// 启动确认需要完整预检结果。项目日志只保留计数，也兼容旧版清单和被截断的后台消息。
+function activityMessage(message) {
+  const marker = "WORLD_ASSET_PREFLIGHT_FAILED：";
+  const index = message?.indexOf(marker) ?? -1;
+  if (index < 0) return message;
+  const prefix = message.slice(0, index) + "资源预检未通过";
+  try {
+    const report = JSON.parse(message.slice(index + marker.length));
+    const errors = report.errorCount ?? report.errors?.length;
+    const warnings = report.warningCount ?? report.warnings?.length;
+    if (Number.isSafeInteger(errors) && Number.isSafeInteger(warnings))
+      return prefix + `（${errors} 项错误，${warnings} 项提示）`;
+  } catch { /* 截断的清单可能仍包含路径。 */ }
+  return prefix;
 }
 
 class ActivityCenter extends EventEmitter {
@@ -51,6 +67,7 @@ class ActivityCenter extends EventEmitter {
           const value = JSON.parse(line);
           if (value.kind === "task") this.tasks.set(value.task.id, value.task);
           else if (value.kind === "event") {
+            value.event.message = activityMessage(value.event.message);
             events.set(value.event.id, value.event);
             if (events.size > 3000) events.delete(events.keys().next().value);
           } else if (value.kind === "event-update") {
@@ -103,6 +120,8 @@ class ActivityCenter extends EventEmitter {
     this.emit("state", this.snapshot());
   }
   event({ method, level = "info", message, projectId = null, operationId = null, source = "ui", details = null, incident = false }) {
+    message = activityMessage(message);
+    if (source === "background") message = message.slice(0, 2000);
     const now = new Date().toISOString();
     const key = this.eventKey({ method, level, projectId, source, message, details });
     const previous = level === "error" ? this.recent.get(key) : null;
@@ -192,7 +211,7 @@ class ActivityCenter extends EventEmitter {
     this.emitState();
     return this.snapshot();
   }
-  async export(target, filters = {}) {
+  async export(target, filters = {}, version = "") {
     const destination = path.resolve(target);
     const directory = path.resolve(this.directory);
     if (destination.toLowerCase().startsWith(directory.toLowerCase() + path.sep))
@@ -207,8 +226,9 @@ class ActivityCenter extends EventEmitter {
     const value = this.snapshot(filters);
     const lines = [
       `# 大果喵游戏工具箱项目日志 ${new Date().toISOString()}`,
+      ...(version ? ["# 导出时工具箱版本 " + version] : []),
       ...value.tasks.slice().reverse().map((task) =>
-        `[${task.finishedAt || task.startedAt || ""}] [task] [${task.status}] ${task.method} ${task.message}${task.error ? ` | ${task.error}` : ""}`,
+        `[${task.finishedAt || task.startedAt || ""}] [task] [${task.status}] ${task.method} ${task.message}${task.error && task.error !== task.message ? ` | ${task.error}` : ""}`,
       ),
       ...value.events.slice().reverse().map((event) =>
         `[${event.time || ""}] [${event.level}] [${event.source || "system"}] ${event.method} ${event.message}${event.repeatCount > 1 ? ` (重复 ${event.repeatCount} 次)` : ""}`,
