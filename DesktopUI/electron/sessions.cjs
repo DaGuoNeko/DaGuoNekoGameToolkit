@@ -413,20 +413,6 @@ class Sessions extends EventEmitter {
     const assets = await this.worlds.validateAssets(worldId, config);
     return { ...assets, profileId, profileName: profile.name };
   }
-  async checkWorldAssets(worldId, mode = "strict", config = {}, expectedDigest, worlds = this.worlds) {
-    const assets = await worlds.validateAssets(worldId, config);
-    const counts = {};
-    for (const item of assets.errors) counts[item.type] = (counts[item.type] || 0) + 1;
-    const summary = { ok: assets.ok, digest: assets.digest, errorCount: assets.errors.length,
-      warningCount: assets.warnings?.length || 0, counts, mode,
-      errors: assets.errors.slice(0, 20).map(({type,file,key,pack,error,reason,index}) =>
-        ({type,file:file?.slice(0,256),key:key?.slice(0,64),pack:pack?.slice(0,128),error:error?.slice(0,160),reason,index})) };
-    const unsafe = assets.errors.find(e => e.type === "asset_scan_failed");
-    if (unsafe) throw Error("无法安全检查资源目录，请检查链接和访问权限：" + unsafe.file);
-    if (mode === "report" ? !expectedDigest || expectedDigest !== assets.digest : !assets.ok)
-      throw Error("WORLD_ASSET_PREFLIGHT_FAILED：" + JSON.stringify(summary));
-    return summary;
-  }
   async startPrepared(profileId, worldId, blank, automation, worlds = this.worlds) {
     if (this.closed) throw Error("工具箱正在关闭，不能启动游戏");
     if (
@@ -508,9 +494,6 @@ class Sessions extends EventEmitter {
       }
       const resolved = this.resolveGame(automation?.runtimeConfig || snapshot.config, profile, automation?.gameExecutablePath);
       let config = resolved.config;
-      // 配置解析后、隔离及文件准备前检查本次实际启用的资源。
-      if (automation?.beforeStart) await automation.beforeStart(config);
-      else if (worldId && worlds?.validateAssets) await this.checkWorldAssets(worldId, "strict", config, undefined, worlds);
       const launchSource = {
         mode:
           automation?.runtimeConfig || blank
@@ -554,6 +537,7 @@ class Sessions extends EventEmitter {
           worldId,
           profileId,
           !!quickTest,
+          config.included_mod_dirs,
         );
         if (quickTest)
           await worlds.saveQuickTest(worldId, quickTest.modIds);

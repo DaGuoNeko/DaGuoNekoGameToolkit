@@ -3,6 +3,7 @@ const fs = require("node:fs/promises"),
   crypto = require("node:crypto"),
   jsonc = require("jsonc-parser");
 const { atomicWrite } = require("../../services.cjs");
+const { walkPackDirectory } = require("./world-path.cjs");
 const kinds = ["behavior", "resource"];
 const storageName = ".toolbox-packs";
 const uuid = (value) =>
@@ -957,7 +958,7 @@ async function prepareWorldPacksInRunDirectory(
   return result;
 }
 
-// 与启动器共用清单与外部包解析，预检不迁移、不挂载、不写回来源。
+// 解析启用包，不迁移、不挂载、不写回来源。
 async function launchAssetPacks(root, plan, external, present) {
   const selected = new Map();
   if (present) {
@@ -967,19 +968,26 @@ async function launchAssetPacks(root, plan, external, present) {
       for (const kind of kinds) for (const ref of refs[kind]) {
         const own = available.get(ref.pack_id);
         if (own) selected.set(path.resolve(own.dir).toLowerCase(), {
-          dir: own.dir, label: kind + "_packs/" + path.basename(own.dir),
+          dir: own.dir, kind: own.kind, label: kind + "_packs/" + path.basename(own.dir),
         });
       }
     }
   }
   for (const p of await externalPacks(external, root)) {
     const key = path.resolve(p.dir).toLowerCase();
-    if (!selected.has(key)) selected.set(key, { dir: p.dir, label: "external/" + p.id });
+    if (!selected.has(key)) selected.set(key, { dir: p.dir, kind: p.kind, label: "external/" + p.id });
   }
   return [...selected.values()];
 }
 
+// 正常启动挂载内置包前已有存档链接检查。重启需在停止原主机前一并确认内置包路径。
+async function assertPackPaths(root, external, plan = null) {
+  const packs = await launchAssetPacks(root, plan, external, !!plan);
+  for (const { dir } of packs) await walkPackDirectory(dir);
+}
+
 module.exports = {
+  assertPackPaths,
   launchAssetPacks,
   packRevision,
   inspectWorldPacks,

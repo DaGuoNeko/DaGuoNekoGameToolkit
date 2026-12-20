@@ -3,6 +3,7 @@ const fs = require("node:fs/promises"),
   crypto = require("node:crypto");
 const { resolvePaths, profileDefaults } = require("../profiles/profiles.cjs");
 const { quickTestMods } = require("./quick-test.cjs");
+const { assertPackPaths } = require("../worlds/world-packs.cjs");
 const hash = (value) =>
   crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
 function sourceSelection(config) {
@@ -202,9 +203,7 @@ class ReloadSources {
       const world = await this.sessions.worlds.inspect(latest.world);
       if (!world.present || !world.ready || world.deleted)
         throw Error("目标存档不可用，请先恢复存档目录");
-      // 严格预检失败必须保留旧主机。真正启动时再次核对实际来源。
-      if (this.sessions.checkWorldAssets)
-        await this.sessions.checkWorldAssets(worker.session.worldId, "strict", latest.config);
+      await assertPackPaths(world.path, latest.config.included_mod_dirs, latest.world.embeddedPacks);
       await this.sessions.previewWorld(worker.session.worldId, {
         sessionId: worker.session.id,
         snapshot: latest.snapshot,

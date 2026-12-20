@@ -20,6 +20,7 @@ const defaults = {
   AppearanceMode: "System",
   ThemeHue: 210,
   SidebarCollapsed: false,
+  WorldListView: false,
   BgImagePath: "",
   BgImageOpacity: 0.06,
   BgImageBlur: 0,

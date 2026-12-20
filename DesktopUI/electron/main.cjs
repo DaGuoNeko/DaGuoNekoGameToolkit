@@ -921,17 +921,8 @@ async function dispatch(method, args, source = win) {
     case "launch.quick": {
       const quick = method === "launch.quick";
       const worldId = args.worldId || null;
-      if (args.assetPreflight === "report" && (args.confirmed !== true || !/^[a-f0-9]{64}$/.test(args.assetDigest || "")))
-        throw Error("请先确认本次资源预检结果");
-      return launcher.start(quick ? null : args.profileId || args.id, worldId, null, worldId || quick ? {
-        ...(quick ? { quickTest: { modIds: args.modIds, revision: args.revision } } : {}),
-        beforeStart: async config => {
-          const assets = await launcher.checkWorldAssets(worldId, args.assetPreflight, config, args.assetDigest);
-          if (!assets.ok || assets.warningCount) activityCenter.event({ method, level: "warning",
-            message: "资源检查发现 " + assets.warningCount + " 项提示，确认继续的错误 " + assets.errorCount + " 项",
-            details: { worldId, ...assets } });
-        },
-      } : null);
+      return launcher.start(quick ? null : args.profileId || args.id, worldId, null,
+        quick ? { quickTest: { modIds: args.modIds, revision: args.revision } } : null);
     }
     case "launch.blank":
       return launcher.startBlank(args.userName);
@@ -945,6 +936,9 @@ async function dispatch(method, args, source = win) {
       return launcher.remove(args.sessionId);
     case "worlds.list":
       return worlds.list(args.projectId, args.includePackChecks === true);
+    case "worlds.set-view":
+      // 单独保存显示偏好，避免触发全局设置变更时的存档和 MCStudio 重扫。
+      return (await store.updateSettings({ WorldListView: args.list }, () => store.settingsRevision())).settings;
     case "worlds.reorder":
       return worlds.reorder(args.worldIds, args.revision);
     case "mcstudio.scan":

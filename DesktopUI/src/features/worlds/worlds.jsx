@@ -72,6 +72,8 @@ function StudioWorlds({ worlds, disabled, onImport }) {
   );
 }
 export function WorldHome({
+  view,
+  onViewChange,
   projectId,
   profiles,
   runtimeState,
@@ -91,12 +93,12 @@ export function WorldHome({
   onBrowseContent,
   onRuntime,
   onActivity,
+  onNotice,
   openRequest,
   onOpenRequestHandled,
   onEditProfile,
 }) {
   const [focusId, setFocusId] = useWorkspaceState("world-focus", "");
-  const [view, setView] = useWorkspaceState("world-view", "cards");
   const [workspaceRequest, setWorkspaceRequest] = useState(null);
   const openWorkspace = (world, tab = "overview", fromLaunch = false) => {
     setFocusId(world.id);
@@ -353,16 +355,17 @@ export function WorldHome({
         if (before !== ticket.current) {
           await refresh();
         } else {
-          // 排序不需要重新扫描 MCStudio 或读取所有存档目录。
+          // 使用主进程核对过的完整顺序，复用已扫描的存档和启动预览。
           ++ticket.current;
-          const visible = new Map(items.map(w => [w.id, w]));
-          let next = 0;
+          const records = new Map(worlds.map(w => [w.id, w]));
           setLibrary({
             revision: saved.revision, scanId,
-            worlds: worlds.map(w => visible.has(w.id) ? visible.get(worldIds[next++]) : w),
+            worlds: saved.worldIds.map(id => records.get(id)),
           });
         }
+        onNotice("存档顺序已保存");
       } catch (e) {
+        onNotice("未能确认存档顺序，请核对列表");
         setError(e.message);
         await refresh();
       } finally {
@@ -533,10 +536,10 @@ export function WorldHome({
           />
           <Button onClick={refresh}>刷新</Button>
           <div role="group" aria-label="存档显示方式" className="world-view">
-            <button aria-pressed={view === "cards"} onClick={() => setView("cards")}>
+            <button aria-pressed={view === "cards"} onClick={() => onViewChange("cards")}>
               <Icon name="grid" size={16} />卡片
             </button>
-            <button aria-pressed={view === "list"} onClick={() => setView("list")}>
+            <button aria-pressed={view === "list"} onClick={() => onViewChange("list")}>
               <Icon name="list" size={16} />列表
             </button>
           </div>

@@ -14,7 +14,7 @@
 
 通过 `preview_world_launch.engineCapabilities` 查看单项准入。启动后 `client_readiness.engine` 分开报告当前构建的准入和运行时观测结果，后者包括调试连接、玩家、世界、窗口、隔离和本机入房阶段。未知构建的本机自动入房只能尝试，调试可用不会赋予独立主机或来宾权限。
 
-`preview_world_launch` 可在不启动游戏的情况下检查存档的有效版本、版本来源、预计主机模式及阻塞原因。`toolbox_status.pendingStarts` 返回本工具箱的排队与准备状态。实际启动仍会核对资源、存档占用和配置，写操作继续显式绑定目标实例及会话。
+`preview_world_launch` 可在不启动游戏的情况下检查存档的有效版本、版本来源、预计主机模式及阻塞原因。`toolbox_status.pendingStarts` 返回本工具箱的排队与准备状态。实际启动仍会核对模组加载清单、存档占用和配置，写操作继续显式绑定目标实例及会话。
 
 | 范围 | 新工具 | 约束 |
 |---|---|---|
@@ -22,10 +22,10 @@
 | 断言 | `list_client_assertions`、`resolve_client_assertion` | 精确会话、代次、进程身份和断言 ID；只支持明确识别的 Ignore/忽略按钮 |
 | 截图 | `capture_client_window` | 所属窗口客户区原始像素 PNG，包含尺寸、时间、窗口状态和图片摘要 |
 | 配置 | `list_projects`、`read_project`、`create_project`、`update_project` | project 表示当前启动配置；修改白名单字段并保留 JSONC 与未知字段 |
-| 全局设置 | `read_settings`、`update_settings` | revision 防止覆盖过期读数；当前 MCP 不允许关闭自身连接开关 |
+| 全局设置 | `read_settings`、`update_settings` | `WorldListView` 为布尔值，`true` 显示存档列表，`false` 显示卡片。revision 防止覆盖过期读数，当前 MCP 不允许关闭自身连接开关 |
 | 游戏选项 | `read_game_options`、`update_game_options` | 修改下次启动覆盖模板；数值采用 options.txt 的字符串形式 |
 | 存档 | `inspect_world_source`、`import_world`、`clone_world`、`recycle_world`、`restore_world`、`purge_world` | 检查来源、复制/原目录导入、复制已登记存档；沿用运行冲突、路径、ZIP 和备份保护 |
-| 预检 | `validate_world_assets` | 按绑定配置扫描有效加载包，返回文件、引用、问题与摘要 |
+| 资源诊断 | `validate_world_assets` | 手动检查绑定配置中的启用包，返回文件、引用、问题与摘要 |
 | 离线世界数据 | `scan_world_data`、`read_world_data`、`world_data_scan_state`、`compare_world_data` | 仅已登记存档；不启动游戏、不写数据库；显式 requestId、有界快照、覆盖与分页 |
 | 固定拍摄 | `capture_scene` | 结构化参数、能力检查、区块等待、参数回读和截图前后核对；HUD 回读暂不支持 |
 | 地形探针 | `probe_dimension_runtime`、`probe_build_height` | 读取实体所在维度的实际高度边界和候选 Y 方块；高度试写只允许明确登记的测试副本及其独立主机，逐项核验回读和恢复 |
@@ -76,7 +76,9 @@
 
 `client_logs` 默认读取脚本日志，指定 `channel:"game"` 可读原版日志、采集阶段、错误和重试状态。两类日志都按会话查询，不能把尚未采集到内容理解为游戏没有报错。
 
-用 `validate_world_assets(worldId)` 或存档工作区的「资源诊断」检查默认启动将启用的内置包及外部模组。PNG 检查包含结构、CRC、解压长度和扫描行，超过 64 MiB 解压预算会提示未完整验证。原版别名、UI 空占位与确认缺失的文件分级展示。快速测试使用当次选择的模组，可能与默认配置不同。严格启动失败时先核对报告，再用新的 `requestId` 和 `assetPreflight:"report"`、`confirmed:true`、`assetDigest` 尝试。摘要必须是刚才返回的 `digest`，资源变化后需要重新检查。目录无法安全访问、存档占用和引擎限制仍会阻止启动。
+用 `validate_world_assets(worldId)` 手动检查绑定配置中启用的内置包和外部模组。快速测试勾选的模组可能与此范围不同。`launch_world` 不执行资源诊断，不再接收 `assetPreflight`、`assetDigest` 或 `confirmed`，也不返回预检报告。检查结果不影响启动，存档占用、模组清单和引擎限制仍然生效。
+
+行为包根目录缺少 `entities/` 时，`warnings` 返回 `missing_entities_directory`，提示网易手机端的脚本加载风险。空目录有效，补齐后重新检查会更新 `digest`。PNG 检查包含结构、CRC、解压长度和扫描行，超过 64 MiB 解压预算会提示未完整验证。原版别名、UI 空占位与确认缺失的文件分级展示。
 
 存档管理采用单目标操作。先用 `list_worlds` 核对 ID、名称、是否原目录和回收状态。传入当前 `instanceId`、`worldId`、独立 `requestId` 和 `confirmed:true` 调用 `recycle_world` 或 `restore_world`。永久删除仅限回收站，`purge_world` 还必须传入完全匹配的 `name`。原目录模式只移除登记及已核验的挂载入口。独立副本会实际删除数据。
 
@@ -124,7 +126,7 @@ occurrenceCount 按会话、连接代次和进程身份统计；同一弹窗反�
 
 ## 导入与副本
 
-`inspect_world_source` 不创建登记和配置；ZIP 的完整 CRC 校验仍在实际导入阶段进行。`import_world` 的 source 使用绝对路径，支持文件夹、ZIP、MCWORLD；mode 默认 copy。省略 profileId 时自动创建干净配置，只在存档数据验证成功后创建。
+手动调用 `inspect_world_source` 检查文件夹时会返回目录内的资源诊断，不创建登记和配置。ZIP 的完整 CRC 校验仍在实际导入阶段进行。`import_world` 的 source 使用绝对路径，支持文件夹、ZIP、MCWORLD；mode 默认 copy。省略 profileId 时自动创建干净配置，只在存档数据验证成功后创建。
 
 copy 保留原目录并创建独立存档数据；linked 直接使用原目录，游戏进度会写回原存档。`clone_world` 复制停止的已登记存档。二者均不复制配置中指向外部目录的模组源码，独立运行环境也不等于源码副本。默认自动配置不额外继承外部模组，若需要复用请明确传 profileId。
 

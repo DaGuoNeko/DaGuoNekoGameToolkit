@@ -26,7 +26,7 @@ function label(method) {
   }[method] || method;
 }
 
-// 启动确认需要完整预检结果。项目日志只保留计数，也兼容旧版清单和被截断的后台消息。
+// 兼容旧版启动预检记录，项目日志只保留计数，避免暴露截断清单里的路径。
 function activityMessage(message) {
   const marker = "WORLD_ASSET_PREFLIGHT_FAILED：";
   const index = message?.indexOf(marker) ?? -1;

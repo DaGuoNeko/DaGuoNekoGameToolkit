@@ -92,7 +92,7 @@ const delay = ms => new Promise(resolve=>setTimeout(resolve,ms));
     const start=await call("launch_world",{instanceId,requestId:randomUUID(),worldId:active.id});
     sessionId=start.client.sessionId;
     assert.equal(start.client.storageMode,"isolated");
-    assert.equal(start.assetPreflight.ok,true);
+    assert.equal("assetPreflight" in start,false);
     assert.equal(start.client.worldId,active.id);
     assert.ok(start.client.sourceRoots.length > 0);
     assert.ok(start.client.sourceRoots.every(dir=>path.resolve(dir).toLowerCase().startsWith(root.toLowerCase()+path.sep)));
@@ -106,7 +106,7 @@ const delay = ms => new Promise(resolve=>setTimeout(resolve,ms));
     }
     assert.ok(ready.ready,"未能确认测试地图加载完成");
     const target={sessionId,generation:ready.generation};
-    console.log("Ready",start.assetPreflight.warningCount);
+    console.log("Ready");
     if (normalInventory) {
       const status=await call("toolbox_status");
       assert.equal(status.instanceId,instanceId);

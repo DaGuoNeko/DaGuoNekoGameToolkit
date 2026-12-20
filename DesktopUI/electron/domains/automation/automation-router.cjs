@@ -677,20 +677,13 @@ class AutomationRouter {
       case "launch_client":
       case "launch_world":
         return this.once(name, args, async () => {
-          let state, assetPreflight;
+          let state;
           if (name === "launch_world") {
-            if (args.assetPreflight === "report" && (args.confirmed !== true || !args.assetDigest))
-              throw Error("请先按当前启动配置检查资源，并传入确认过的 assetDigest");
             const world = (await this.worlds.list()).worlds.find(
               (w) => w.id === args.worldId,
             );
             if (!world?.profileId) throw Error("存档不存在或未绑定启动配置");
-            state = await this.sessions.start(world.profileId, world.id, null, {
-              debug: true,
-              beforeStart: async config => {
-                assetPreflight = await this.sessions.checkWorldAssets(args.worldId, args.assetPreflight, config, args.assetDigest);
-              },
-            });
+            state = await this.sessions.start(world.profileId, world.id, null, { debug: true });
           } else {
             if (args.mode === "profile" && !args.profileId)
               throw Error("profile 模式需要 profileId");
@@ -709,7 +702,6 @@ class AutomationRouter {
             ),
             instanceId: this.instanceId,
             requestId: args.requestId,
-            ...(assetPreflight ? {assetPreflight} : {}),
           });
         });
       case "client_logs": {

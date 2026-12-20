@@ -42,7 +42,60 @@ test("IDAT corruption is rejected even when the chunk CRC still matches", async 
   const result = await validateWorldAssets(root);
   assert.match(result.errors[0].error,/IDAT/);
 });
-test("world asset preflight validates PNG structure, empty paths and missing references", async (t) => {
+test("manual diagnostics require only an empty top-level entities directory in behavior packs", async t => {
+  const { root } = await fixture(t);
+  const pack = path.join(root, "behavior_packs", "Test");
+  const entities = path.join(pack, "entities");
+  await fs.mkdir(path.join(pack, "nested", "entities"), { recursive: true });
+  const missing = await validateWorldAssets(root);
+  assert.equal(missing.ok, true);
+  assert.deepEqual(missing.warnings.map(w => [w.type,w.pack,w.file]), [
+    ["missing_entities_directory","behavior_packs/Test","entities/"],
+  ]);
+  assert.match(missing.warnings[0].reason, /手机端.*脚本.*空目录/);
+  await assert.rejects(fs.stat(entities), { code:"ENOENT" });
+  await fs.mkdir(entities);
+  const fixed = await validateWorldAssets(root);
+  assert.deepEqual(fixed.warnings, []);
+  assert.notEqual(fixed.digest, missing.digest);
+  assert.deepEqual(await fs.readdir(entities), []);
+  await fs.writeFile(path.join(entities, "example.json"), "{}");
+  assert.deepEqual((await validateWorldAssets(root)).warnings, []);
+});
+test("manual diagnostics use enabled pack kinds for internal and external entities checks", async t => {
+  const { root, pack } = await fixture(t);
+  const { launchAssetPacks } = require("../electron/domains/worlds/world-packs.cjs");
+  const version = [1,0,0];
+  const behavior = async (dir, id) => {
+    await fs.mkdir(dir, { recursive:true });
+    await fs.writeFile(path.join(dir,"manifest.json"), JSON.stringify({
+      header:{uuid:id,version}, modules:[{type:"data"}],
+    }));
+    return {pack_id:id,version};
+  };
+  const active = path.join(root,"behavior_packs","Active");
+  const ref = await behavior(active, "22222222-2222-4222-8222-222222222222");
+  await fs.writeFile(path.join(root,"world_behavior_packs.json"),JSON.stringify([ref]));
+  await fs.writeFile(path.join(root,"world_resource_packs.json"),"[]");
+  const off = path.join(root,"behavior_packs","Disabled");
+  await behavior(off, "33333333-3333-4333-8333-333333333333");
+  const external = path.join(root,"addons","Example");
+  const addon = await behavior(external, "44444444-4444-4444-8444-444444444444");
+  await fs.writeFile(path.join(external,"entities"), "not a directory");
+  const selected = await launchAssetPacks(root,undefined,[path.dirname(external),pack,{path:off,enabled:false}],true);
+  const report = await validateWorldAssets(root,selected);
+  assert.deepEqual(report.warnings.map(w=>w.pack), ["behavior_packs/Active","external/"+addon.pack_id]);
+  assert.equal(report.packs.length,3);
+  assert.equal(report.errors.length,0);
+  assert.equal(report.packs.find(p=>p.root===external).warnings[0].type, "missing_entities_directory");
+  await fs.unlink(path.join(external,"entities"));
+  await fs.symlink(pack,path.join(external,"entities"),process.platform === "win32" ? "junction" : "dir");
+  t.after(() => fs.unlink(path.join(external,"entities")).catch(() => {}));
+  const linked = await validateWorldAssets(root,selected);
+  assert.equal(linked.errors[0].type,"asset_scan_failed");
+  assert.equal(linked.errors[0].file,"external/"+addon.pack_id);
+});
+test("world asset diagnostics validate PNG structure, empty paths and missing references", async (t) => {
   const f = await fixture(t);
   await fs.writeFile(path.join(f.pack, "ui.jsonc"), `{
     "texture": "textures/ok.png",
@@ -112,14 +165,14 @@ test("loaded packs exclude disabled assets and distinguish trailing data from da
   assert.equal((await validateWorldAssets(root)).ok,false);
   assert.equal((await launchAssetPacks(root,undefined,[{path:off,enabled:true}],true)).length,2);
 });
-test("world asset preflight rejects truncated PNGs and accepts a clean pack", async (t) => {
+test("world asset diagnostics reject truncated PNGs and accept a clean pack", async (t) => {
   const f = await fixture(t);
   assert.equal((await validateWorldAssets(f.root)).ok, true);
   await fs.writeFile(path.join(f.pack, "textures", "bad.png"), png.subarray(0, 20));
   const result = await validateWorldAssets(f.root);
   assert(result.errors.some(e => e.type === "invalid_png" && e.file.endsWith("bad.png")));
 });
-test("preflight rejects header-only PNGs and reports uncertain references as warnings", async (t) => {
+test("diagnostics reject header-only PNGs and report uncertain references as warnings", async (t) => {
   const f = await fixture(t);
   await fs.writeFile(path.join(f.pack, "textures", "empty.png"), Buffer.concat([png.subarray(0,33),png.subarray(-12)]));
   await fs.writeFile(path.join(f.pack, "ui.json"), JSON.stringify({texture:"textures/vanilla_alias"}));
@@ -128,7 +181,7 @@ test("preflight rejects header-only PNGs and reports uncertain references as war
   assert.equal(result.warnings.length,1);
   assert.equal(result.warnings[0].reason,"extensionless_alias_or_vanilla_reference");
 });
-test("preflight reports redirected packs and continues checking independent packs", async (t) => {
+test("diagnostics report redirected packs and continue checking independent packs", async (t) => {
   const f = await fixture(t);
   const alias = path.join(f.root,"behavior_packs");
   await fs.symlink(path.join(f.root,"resource_packs"),alias,process.platform === "win32" ? "junction" : "dir");

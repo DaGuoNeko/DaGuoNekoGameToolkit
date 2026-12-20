@@ -47,6 +47,7 @@ test("world order survives reopening and only replaces visible slots, with revis
   flags.game = true;
   const saved = await worlds.reorder(order, revision);
   assert.notEqual(saved.revision, revision);
+  assert.deepEqual(saved.worldIds, [c.id, hidden.id, a.id, trash.id, b.id]);
   assert.equal(await fs.readFile(worlds.file + ".bak", "utf8"), before);
   const reopened = new WorldLibrary(store, worlds.worldsRoot);
   const result = await reopened.list();
@@ -60,6 +61,37 @@ test("world order survives reopening and only replaces visible slots, with revis
     await assert.rejects(reopened.reorder(invalid, saved.revision), /排序清单/);
   assert.equal((await reopened.list()).revision, saved.revision);
   await assert.rejects(fs.stat(worlds.location(a.id)), { code: "ENOENT" });
+});
+
+test("reopening the list immediately after a drop reads the pending order and its revision", async t => {
+  const { worlds, id } = await setup(t);
+  const a = await worlds.create(id, { name: "A" });
+  const b = await worlds.create(id, { name: "B" });
+  const { revision } = await worlds.list();
+  const order = [b.id, a.id];
+  const [saved, reopened] = await Promise.all([worlds.reorder(order, revision), worlds.list()]);
+  assert.deepEqual(reopened.worlds.map(w => w.id), order);
+  assert.equal(reopened.revision, saved.revision);
+  await assert.rejects(worlds.reorder([a.id, b.id], revision), /索引已变化/);
+  assert.equal((await worlds.list()).revision, saved.revision);
+});
+
+test("a conflicting index replacement during a drop is reported and the replacement is preserved", async t => {
+  const { worlds, id } = await setup(t);
+  const a = await worlds.create(id, { name: "A" });
+  const b = await worlds.create(id, { name: "B" });
+  const before = await fs.readFile(worlds.file, "utf8");
+  const { revision } = await worlds.list();
+  const write = worlds.write.bind(worlds);
+  t.mock.method(worlds, "write", async data => {
+    await write(data);
+    await fs.writeFile(worlds.file, before);
+  });
+  const pending = worlds.reorder([b.id, a.id], revision);
+  const list = worlds.list();
+  await assert.rejects(pending, /索引已变化/);
+  assert.equal((await list).revision, revision);
+  assert.equal(await fs.readFile(worlds.file, "utf8"), before);
 });
 
 test("world cards are isolated by project and selection preserves JSONC and unknown config fields", async (t) => {

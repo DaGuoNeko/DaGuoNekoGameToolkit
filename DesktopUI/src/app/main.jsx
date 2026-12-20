@@ -386,35 +386,15 @@ function App() {
       setBusy("");
     }
   }
-  function confirmAssetRisk(error, retry) {
-    const prefix = "WORLD_ASSET_PREFLIGHT_FAILED：";
-    if (!error.message.includes(prefix)) return false;
-    let assets;
-    try { assets = JSON.parse(error.message.slice(error.message.indexOf(prefix) + prefix.length)); }
-    catch { return false; }
-    const names = { invalid_png:"图片损坏", invalid_json:"JSON 无效", empty_resource_path:"空路径",
-      missing_resource_reference:"缺少引用", atlas_frame_out_of_bounds:"图集帧越界" };
-    setConfirm({
-      title: "仍要尝试启动此存档？",
-      detail: <span style={{display:"block", maxHeight:"45vh", overflow:"auto", overflowWrap:"anywhere"}}>
-        本次启用的资源有 {assets.errorCount} 项错误、{assets.warningCount} 项提示。继续启动可能出现贴图或界面异常，存档锁和版本检查仍会执行。
-        <strong style={{display:"block",margin:"12px 0 6px"}}>{Object.entries(assets.counts).map(([key,count]) => (names[key] || key) + " " + count).join(" · ")}</strong>
-        {assets.errors.map((e,i) => <span style={{display:"block"}} key={i}>{names[e.type] || e.type} · {e.pack}/{e.file} {e.error}</span>)}
-        {assets.errorCount > assets.errors.length && <span>仅显示前 {assets.errors.length} 项。</span>}
-      </span>,
-      action: () => retry({assetPreflight:"report", confirmed:true, assetDigest:assets.digest}),
-    });
-    return true;
-  }
   async function startTarget(profileId, worldId = null) {
-    const action = async (confirmation = {}) => {
+    const action = async () => {
       try {
         if (gameOptionsDirty) await saveGameOptionsDraft();
         if (snapshot?.project.id === profileId && dirty) await saveConfig();
-        receive(await api("launch.start", { profileId, worldId, ...confirmation }));
+        receive(await api("launch.start", { profileId, worldId }));
         go(worldId ? "launch" : "logs");
       } catch (error) {
-        if (!confirmAssetRisk(error, action)) report(error);
+        report(error);
       }
     };
     if ((snapshot?.project.id === profileId && dirty) || gameOptionsDirty)
@@ -430,8 +410,6 @@ function App() {
     try {
       receive(await api("launch.quick", args));
       go("launch");
-    } catch (error) {
-      if (!confirmAssetRisk(error, next => startQuick({...args,...next}))) throw error;
     } finally {
       setBusy("");
     }
@@ -637,6 +615,9 @@ function App() {
             )}
             {page === "launch" && (
               <WorldHome
+                view={settings.WorldListView ? "list" : "cards"}
+                onViewChange={view => api("worlds.set-view", { list: view === "list" }).then(setSettings).catch(report)}
+                onNotice={setNotice}
                 openRequest={worldOpenRequest}
                 onOpenRequestHandled={() => setWorldOpenRequest(null)}
                 onEditProfile={world => selectProject(world.profileId, () => {

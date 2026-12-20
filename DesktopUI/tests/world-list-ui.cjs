@@ -19,6 +19,11 @@ async function writeJson(file, value) {
   const store = new WorkspaceStore(data);
   await store.load();
   await new Profiles(store).initialize();
+  // 模拟还没有显示方式字段的旧设置，切换视图时应保留扩展字段和备份。
+  const settings = JSON.parse(await fs.readFile(store.file, "utf8"));
+  delete settings.settings.WorldListView;
+  settings.settings.futureOption = { keep: true };
+  await writeJson(store.file, settings);
   const worlds = new WorldLibrary(store, root);
   for (const name of ["海岸建筑测试", "生存世界", "地形备份", "群落测试", "城市设计"]) {
     const world = await worlds.create(store.value.projects[0].id, { name });
@@ -36,26 +41,43 @@ async function writeJson(file, value) {
     await writeJson(path.join(studio, "game/config/account/Cpp/MC_GAME", id + ".cppconfig"),
       { MainComponentId: "demo", world_info: { level_id: id } });
   }
-  const env = { ...process.env, DGN_GAME_DATA_DIR: data };
+  const local = artifactPath("world-list/local-user");
+  await fs.mkdir(local, { recursive: true });
+  const env = { ...process.env, LOCALAPPDATA: local, DGN_GAME_DATA_DIR: data };
   delete env.ELECTRON_RUN_AS_NODE;
   const exe = process.env.DGN_GAME_TEST_EXE;
-  const app = await electron.launch({ executablePath: exe || undefined, args: exe ? [] : ["."], env });
-  try {
-    const page = await app.firstWindow();
+  const errors = [];
+  let app, page;
+  async function open() {
+    app = await electron.launch({ executablePath: exe || undefined, args: exe ? [] : ["."], env });
+    page = await app.firstWindow();
     page.setDefaultTimeout(12000);
-    await page.emulateMedia({ reducedMotion: "reduce" });
-    const errors = [];
     page.on("pageerror", error => errors.push(error.message));
+    await page.emulateMedia({ reducedMotion: "reduce" });
+  }
+  try {
+    await open();
     const role = (type, name) => page.getByRole(type, { name, exact: true });
+    const chooseView = async name => {
+      await role("button", name).click();
+      await page.getByRole("button", { name, exact: true, pressed: true }).waitFor();
+    };
     const world = role("article", "存档 海岸建筑测试");
     const library = page.locator(".world-library");
     const summary = library.locator(".studio-worlds summary");
     const search = role("textbox", "搜索存档");
     await world.waitFor();
+    assert.equal(await role("button", "卡片").getAttribute("aria-pressed"), "true");
     assert.match(await summary.innerText(), /MCStudio.*2/s);
     assert.equal(await library.getByText("高塔开发测试", { exact: true }).count(), 0);
     const height = (await world.boundingBox()).height;
-    await role("button", "列表").click();
+    await chooseView("列表");
+    const saved = JSON.parse(await fs.readFile(store.file, "utf8"));
+    assert.equal(saved.settings.WorldListView, true);
+    assert.deepEqual(saved.settings.futureOption, { keep: true });
+    assert.deepEqual(JSON.parse(await fs.readFile(store.file + ".bak", "utf8")), settings);
+    await assert.rejects(page.evaluate(() => window.toolkit.call("worlds.set-view", { list: "invalid" })), /无效设置/);
+    assert.deepEqual(JSON.parse(await fs.readFile(store.file, "utf8")), saved);
     assert((await world.boundingBox()).height < height * 0.7);
     assert((await role("article", "存档 生存世界").boundingBox()).x === (await world.boundingBox()).x);
     for (const name of ["启动此存档", "快速测试", "复制存档", "打开目录", "删除存档", "打开存档控制台"])
@@ -97,11 +119,12 @@ async function writeJson(file, value) {
     await page.screenshot({ path: artifactPath("outputs/list-selected.png") });
     await role("button", "上移所选存档").click();
     await waitOrder([a, c, b, d, e]);
+    await page.getByText("存档顺序已保存", { exact: true }).waitFor();
     await role("button", "下移所选存档").click();
     await waitOrder([b, a, c, d, e]);
     await card(c).locator(".world-grip").dragTo(card(d));
     await waitOrder([b, d, a, c, e]);
-    await role("button", "卡片").click();
+    await chooseView("卡片");
     assert(await select(a).isChecked() && await select(c).isChecked());
     await page.screenshot({ path: artifactPath("outputs/cards-selected.png") });
     await card(a).locator(".world-grip").dragTo(card(b));
@@ -114,7 +137,7 @@ async function writeJson(file, value) {
     await select(a).check();
     await card(b).getByRole("button", { name: b, exact: true }).click({ modifiers: ["Control"] });
     assert.equal(await library.locator(".world-card.selected").count(), 2);
-    await role("button", "列表").click();
+    await chooseView("列表");
     await search.fill("测试");
     await waitOrder([a, c, e]);
     assert.equal(await library.locator(".world-card.selected").count(), 1);
@@ -131,7 +154,7 @@ async function writeJson(file, value) {
     assert.deepEqual(stored.worlds.map(w => w.name), [c, b, "地形备份", a, d, e]);
     await page.reload();
     await waitOrder([c, b, a, d, e]);
-    await role("button", "列表").click();
+    assert.equal(await role("button", "列表").getAttribute("aria-pressed"), "true");
     for (const [mode, width] of [["Light", 1280], ["Dark", 900]]) {
       await page.evaluate(AppearanceMode => window.toolkit.call("settings.update", { AppearanceMode }), mode);
       await app.evaluate(({ BrowserWindow }, width) => BrowserWindow.getAllWindows()[0].setSize(width, 800), width);
@@ -158,16 +181,26 @@ async function writeJson(file, value) {
     await world.getByRole("button", { name: "打开存档控制台" }).click();
     await role("button", "返回存档列表").click();
     assert.equal(await role("button", "列表").getAttribute("aria-pressed"), "true");
-    await role("button", "卡片").click();
-    await world.waitFor();
+    // 完整退出主进程，使用同一份测试数据再次启动，不重新设置视图或排序。
+    await app.close();
+    await open();
+    await waitOrder([c, b, a, d, e]);
+    assert.equal(await role("button", "列表").getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator(".world-list .world-card").count(), 5);
+    await role("tab", "回收站").click();
+    await page.locator(".world-list").getByRole("article", { name: "存档 地形备份" }).waitFor();
+    await chooseView("卡片");
+    await app.close();
+    await open();
+    await waitOrder([c, b, a, d, e]);
     assert.equal(await role("button", "卡片").getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator(".world-grid .world-card").count(), 5);
     assert.deepEqual(errors, []);
-    console.log("PASS compact worlds, selection, group drag in both views, filtered order, reload, trash and MCStudio import", artifactPath("outputs"));
+    console.log("PASS compact worlds, selection, group drag, filtered order, reload, list and card restarts, trash and MCStudio import", artifactPath("outputs"));
   } catch (error) {
-    const page = await app.firstWindow();
-    await page.screenshot({ path: artifactPath("outputs/failure.png") });
+    if (page && !page.isClosed()) await page.screenshot({ path: artifactPath("outputs/failure.png") });
     throw error;
   } finally {
-    await app.close();
+    await app?.close();
   }
 })().catch(error => { console.error(error); process.exitCode = 1; });

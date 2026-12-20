@@ -17,6 +17,11 @@ const { testResultsRoot } = require("./fixtures/artifacts.cjs");
       game = path.join(root, "Game.exe"),
       launcher = path.join(root, "Launcher.exe");
     await fs.mkdir(source);
+    // 两种启动都应直接通过，即使选择的外部包中有损坏的图片。
+    await fs.writeFile(path.join(source,"manifest.json"), JSON.stringify({
+      header:{uuid:"11111111-1111-4111-8111-111111111111",version:[1,0,0]}, modules:[{type:"resources"}],
+    }));
+    await fs.writeFile(path.join(source,"broken.png"), "invalid");
     await fs.writeFile(game, "not executed");
     const file = path.join(root, "Fixture.cs");
     await fs.writeFile(
@@ -232,6 +237,8 @@ const { testResultsRoot } = require("./fixtures/artifacts.cjs");
       await page.getByRole("button", { name: "查看会话控制台", exact: true }).click();
       const next = path.join(root, "worktree");
       await fs.mkdir(next);
+      await fs.copyFile(path.join(source,"manifest.json"),path.join(next,"manifest.json"));
+      await fs.copyFile(path.join(source,"broken.png"),path.join(next,"broken.png"));
       const original = await profiles.read(p.project.id);
       await profiles.save(p.project.id, original.revision, {
         included_mod_dirs: [next],
@@ -246,7 +253,7 @@ const { testResultsRoot } = require("./fixtures/artifacts.cjs");
         .waitFor();
       await page.getByText("查看本次运行的模组来源", { exact: true }).click();
       await page
-        .locator(".reload-sources code")
+        .locator(".reload-sources details[open] li code")
         .filter({ hasText: source })
         .first()
         .waitFor();
@@ -352,6 +359,10 @@ const { testResultsRoot } = require("./fixtures/artifacts.cjs");
           2,
         ),
       );
+      // 重启验收结束时两台模拟主机仍在运行，按本次会话逐一停止再退出。
+      for (const sessionId of [newA.id, oldB.id])
+        await page.evaluate(id => window.toolkit.call("launch.stop", { sessionId:id }), sessionId);
+      assert.equal((await page.evaluate(() => window.toolkit.call("launch.state"))).sessions.some(s=>s.running), false);
       console.log("PASS reload-sources UI");
       return;
     }

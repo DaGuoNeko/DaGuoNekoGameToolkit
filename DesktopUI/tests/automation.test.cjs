@@ -63,7 +63,6 @@ function fixture() {
     enqueueStart: require("../electron/sessions.cjs").Sessions.prototype.enqueueStart,
     async start(...args) {
       return this.enqueueStart(args[1], async () => {
-        await args[3]?.beforeStart?.();
         calls.push(["start", ...args]);
         await new Promise((r) => setTimeout(r, 10));
         return { selectedSession: "client2" };
@@ -102,7 +101,6 @@ function fixture() {
       list: async () => ({
         worlds: [{ id: "world", profileId: "profile", name: "world" }],
       }),
-      validateAssets: async () => ({ ok: true, digest: "fixture-digest", errors: [] }),
       importWorld: async (profileId, name, source, mode) => ({
         id: "w_imported",
         profileId,
@@ -158,8 +156,6 @@ function fixture() {
       };
     },
   });
-  sessions.worlds = router.worlds;
-  sessions.checkWorldAssets = require("../electron/sessions.cjs").Sessions.prototype.checkWorldAssets;
   return { router, workers, bridges, calls };
 }
 const json = (value) => JSON.parse(value.content[0].text);
@@ -263,17 +259,19 @@ test("MCP accepts int32 custom dimension IDs such as 818555435", () => {
   validate("probe_dimension_runtime", { sessionId: "client1", generation: 1, instanceId: "instance", requestId: "dimension", confirmed: true, dimension: 818555435 });
   assert.throws(() => validate("probe_dimension_runtime", { sessionId: "client1", generation: 1, instanceId: "instance", requestId: "dimension-overflow", confirmed: true, dimension: 2147483648 }));
 });
-test("asset preflight report mode requires explicit confirmation and retains its findings", async () => {
+test("MCP asset diagnostics run only on request and never gate launch_world", async () => {
   const {router,calls}=fixture();
-  router.worlds.validateAssets=async()=>({ok:false,digest:"a".repeat(64),errors:[{type:"fixture_warning"}]});
+  const report={ok:false,errors:[{type:"invalid_png"}],warnings:[{type:"missing_entities_directory"}]};
+  router.sessions.inspectWorldAssets=async id=>{
+    calls.push(["inspect",id]);
+    return report;
+  };
   const args={instanceId:router.instanceId,worldId:"world"};
-  await assert.rejects(router.call("launch_world",{...args,requestId:"strict"}),/PREFLIGHT_FAILED/);
-  await assert.rejects(router.call("launch_world",{...args,requestId:"unconfirmed",assetPreflight:"report"}),/确认/);
-  await assert.rejects(router.call("launch_world",{...args,requestId:"changed",assetPreflight:"report",confirmed:true,assetDigest:"0".repeat(64)}), /PREFLIGHT_FAILED/);
-  assert.equal(calls.length,0);
-  await assert.rejects(router.call("launch_world",{...args,requestId:"missing",assetPreflight:"report",confirmed:true}), /assetDigest/);
-  const result=json(await router.call("launch_world",{...args,requestId:"confirmed",assetPreflight:"report",confirmed:true,assetDigest:"a".repeat(64)}));
-  assert.equal(calls.length,1);assert.equal(result.assetPreflight.errorCount,1);assert.equal(result.assetPreflight.ok,false);
+  assert.deepEqual(json(await router.call("validate_world_assets",{worldId:"world"})),report);
+  const result=json(await router.call("launch_world",{...args,requestId:"start"}));
+  assert.equal("assetPreflight" in result,false);
+  await assert.rejects(router.call("launch_world",{...args,requestId:"old",assetPreflight:"strict"}),/工具参数无效/);
+  assert.deepEqual(calls.map(c=>c[0]),["inspect","start"]);
 });
 test("MCP reports isolated engine versions and the actual running compatibility reason", async () => {
   const { router, workers } = fixture();
@@ -502,9 +500,7 @@ test("launch retries deduplicate, preserve names, serialize starts and reject re
     requestId: "world-start",
     worldId: "world",
   });
-  const { beforeStart, ...launchOptions } = calls.at(-1)[4];
-  assert.equal(typeof beforeStart, "function");
-  assert.deepEqual([...calls.at(-1).slice(0, 4), launchOptions], [
+  assert.deepEqual(calls.at(-1), [
     "start",
     "profile",
     "world",

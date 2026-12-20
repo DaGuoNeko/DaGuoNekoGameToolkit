@@ -2,6 +2,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const jsonc = require("jsonc-parser");
+const { walkPackDirectory } = require("./world-path.cjs");
 
 const PNG_SIGNATURE = Buffer.from([137,80,78,71,13,10,26,10]);
 const jsonExt = new Set([".json", ".jsonc", ".material"]);
@@ -16,22 +17,6 @@ function digest(text) {
 function inside(root, file) {
   const rel = path.relative(root, path.resolve(file));
   return rel && rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel);
-}
-async function walk(root, limit = 200000) {
-  const files = [], queue = [root];
-  while (queue.length) {
-    const dir = queue.pop();
-    for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
-      const file = path.join(dir, entry.name);
-      if (entry.isSymbolicLink()) throw Error("资源目录含链接：" + file);
-      if (entry.isDirectory()) queue.push(file);
-      else if (entry.isFile()) {
-        files.push(file);
-        if (files.length > limit) throw Error("资源文件超过预检上限");
-      }
-    }
-  }
-  return files;
 }
 async function pngError(file, warnings, rel) {
   const bytes = Buffer.isBuffer(file) ? file : await fs.readFile(file);
@@ -156,13 +141,28 @@ async function inspectAtlas(value, root, file, files, result) {
   const {image:unused, ...meta} = value.meta;
   return { ...value, meta, frames:frames.map(({filename, ...row}) => row) };
 }
-async function validateAssetRoot(root, label = root) {
+async function validateAssetRoot(root, label = root, kind) {
   const result = { root, label, ok: true, files: 0, pngs: 0, references: 0, errors: [], warnings: [], digest: null };
-  const stat = await fs.lstat(root);
-  if (stat.isSymbolicLink() || !stat.isDirectory()) throw Error("资源根目录被重定向或不是文件夹：" + root);
-  const files = (await walk(root)).sort();
+  const files = [];
+  let hasEntities = false;
+  await walkPackDirectory(root, (dir, entry) => {
+    if (dir === root && entry.name === "entities" && entry.isDirectory()) hasEntities = true;
+    if (entry.isFile()) {
+      files.push(path.join(dir,entry.name));
+      if (files.length > 200000) throw Error("资源文件超过诊断上限");
+    }
+  });
+  files.sort();
   const fileSet = new Set(files);
   const hashes = crypto.createHash("sha256");
+  if (kind === "behavior") {
+    // 空目录也有效，补齐目录后即使文件内容没变，诊断摘要也应变化。
+    if (hasEntities) hashes.update("entities/\0");
+    else result.warnings.push({
+      type: "missing_entities_directory", file: "entities/",
+      reason: "网易手机端可能无法加载该行为包的脚本。请在包根目录保留 entities/，打包 ZIP 时也要保留空目录。",
+    });
+  }
   for (const file of files) {
     const rel = path.relative(root, file).replaceAll("\\", "/");
     const bytes = await fs.readFile(file);
@@ -221,15 +221,16 @@ async function validateWorldAssets(root, selected) {
       try {
         if (entry.isSymbolicLink()) throw Error("资源包目录含链接");
         if (!entry.isDirectory()) continue;
-        targets.push({ dir:path.join(dir, entry.name), label:relative + "/" + entry.name });
+        targets.push({ dir:path.join(dir, entry.name), label:relative + "/" + entry.name,
+          kind:relative.endsWith("behavior_packs") ? "behavior" : "resource" });
       } catch (error) {
         result.errors.push({ type: "asset_scan_failed", file: relative + "/" + entry.name, error: error.message });
       }
     }
   }
-  for (const {dir,label} of targets) {
+  for (const {dir,label,kind} of targets) {
     try {
-      const pack = await validateAssetRoot(dir, label);
+      const pack = await validateAssetRoot(dir, label, kind);
       result.packs.push(pack);
       result.errors.push(...pack.errors.map(error => ({ ...error, pack:label })));
       result.warnings.push(...pack.warnings.map(warning => ({ ...warning, pack:label })));

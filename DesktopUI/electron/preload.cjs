@@ -183,6 +183,7 @@ const methods = new Set([
   "worlds.clone",
   "worlds.pick-import",
   "worlds.list",
+  "worlds.set-view",
   "worlds.reorder",
   "worlds.sync-pack-versions",
   "worlds.inspect-pack-health",

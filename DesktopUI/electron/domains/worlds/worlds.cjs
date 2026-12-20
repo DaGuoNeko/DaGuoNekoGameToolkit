@@ -8,6 +8,7 @@ const { loadWorldInfo } = require("./world-info.cjs");
 const { openWorldZip } = require("./world-zip.cjs");
 const {
   packRevision,
+  assertPackPaths,
   inspectWorldPacks,
   inspectWorldPackHealth,
   inspectWorldPackVersions,
@@ -76,6 +77,7 @@ class WorldLibrary {
     this.root = path.join(this.worldsRoot, LIBRARY_NAME);
     this.file = path.join(this.root, "worlds.json");
     this.queue = Promise.resolve();
+    this.orderReady = Promise.resolve();
     this.worldLocks = new Map();
     this.importSources = new Set();
     this.appDataOverride = options.appDataOverride || null;
@@ -326,7 +328,8 @@ class WorldLibrary {
     }
   }
   async list(projectId, includePackChecks = false) {
-      // 原子索引已记录 copying；只读查询不等待大型复制完成。
+      // 重新进入存档库时等已提交的排序写完，不等待无关的大型复制。
+      await this.orderReady;
       const project = projectId ? this.scopedProject(projectId) : null,
         data = await this.read();
       const worlds = [];
@@ -365,7 +368,7 @@ class WorldLibrary {
       return { root: this.root, worlds, revision: data._revision };
   }
   reorder(worldIds, expectedRevision) {
-    return this.run(async () => {
+    const operation = this.run(async () => {
       const data = await this.read();
       if (!expectedRevision || expectedRevision !== data._revision)
         throw Error("存档索引已变化，未保存排序。请刷新后重试。");
@@ -382,9 +385,14 @@ class WorldLibrary {
         let next = 0;
         data.worlds = data.worlds.map(w => ids.has(w.id) ? records.get(worldIds[next++]) : w);
         await this.write(data);
+        if ((await this.read())._revision !== data._revision)
+          throw Error("排序写入后存档索引已变化，请核对最新顺序");
       }
-      return { revision: data._revision };
+      return { revision: data._revision, worldIds: data.worlds.map(w => w.id) };
     });
+    // 失败交给原调用方报告，后续列表仍读取磁盘上的有效索引。
+    this.orderReady = operation.catch(() => {});
+    return operation;
   }
   create(projectId, options) {
     return this.run(async () => {
@@ -812,7 +820,7 @@ class WorldLibrary {
       await this.write(data);
     });
   }
-  launchWorld(id, profileId, quickTest = false) {
+  launchWorld(id, profileId, quickTest = false, external = []) {
     return this.run(async () => {
       const data = await this.read(),
         w = this.find(data, null, id),
@@ -822,6 +830,7 @@ class WorldLibrary {
       if (info.deleted || w.copying) throw Error("存档已删除或复制未完成");
       if (w.linkedPath && !info.ready)
         throw Error("原存档目录不存在或缺少 level.dat，请恢复原路径后启动");
+      if (external.length) await assertPackPaths(info.path, external);
       if (info.ready && w.embeddedPacks === undefined) {
         const plan = await inspectWorldPacks(info.path);
         if (plan) {

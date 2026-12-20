@@ -132,18 +132,46 @@ async function fixture(t) {
     mods,
   };
 }
-test("preflight failure leaves the original host running on restart", async t => {
+test("world launch and confirmed restart leave resource diagnostics to explicit requests", async t => {
   const f = await fixture(t);
+  await fs.writeFile(path.join(f.next,"manifest.json"), JSON.stringify({
+    header:{uuid:"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",version:[1,0,0]}, modules:[{type:"data"}],
+  }));
+  await fs.writeFile(path.join(f.next,"broken.png"), "invalid");
   await f.change([f.next]);
+  const inspect = t.mock.method(f.worlds, "validateAssets");
+  const reads = t.mock.method(fs, "readFile");
+  const imageReads = () => reads.mock.calls.filter(c => c.arguments[0] === path.join(f.next,"broken.png")).length;
+  await f.sessions.start(f.id, f.b.id);
   const status = await f.service.status(f.context);
-  const check = f.worlds.validateAssets.bind(f.worlds);
-  f.worlds.validateAssets = async (id, config) => {
-    if (!config) return check(id);
-    return {ok:false,digest:"changed",errors:[{type:"invalid_png",file:"texture.png"}]};
-  };
-  await assert.rejects(f.service.restart({...f.context,confirmed:true,token:status.token}), /WORLD_ASSET_PREFLIGHT_FAILED/);
-  assert.equal(f.worker.session.running,true);
-  assert.deepEqual(f.stops,[]);
+  await f.service.restart({...f.context,confirmed:true,token:status.token});
+  assert.deepEqual(f.stops, [f.a.id]);
+  assert.equal(f.sessions.current.session.running,true);
+  assert.equal(inspect.mock.callCount(),0);
+  assert.equal(imageReads(),0);
+  const report = await f.sessions.inspectWorldAssets(f.a.id);
+  assert.equal(inspect.mock.callCount(),1);
+  assert.equal(imageReads(),1);
+  assert.equal(report.errors[0].type,"invalid_png");
+  assert.equal(report.warnings[0].type,"missing_entities_directory");
+});
+test("unsafe external pack links still block launch and restart before stopping the host", async t => {
+  const f = await fixture(t);
+  await fs.writeFile(path.join(f.next,"manifest.json"), JSON.stringify({
+    header:{uuid:"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",version:[1,0,0]}, modules:[{type:"resources"}],
+  }));
+  await f.change([f.next]);
+  const link = path.join(f.next,"textures");
+  await fs.symlink(f.old,link,process.platform === "win32" ? "junction" : "dir");
+  try {
+    await assert.rejects(f.sessions.start(f.id,f.b.id),/目录含链接/);
+    const status = await f.service.status(f.context);
+    await assert.rejects(f.service.restart({...f.context,confirmed:true,token:status.token}),/目录含链接/);
+    assert.equal(f.worker.session.running,true);
+    assert.deepEqual(f.stops,[]);
+  } finally {
+    await fs.unlink(link);
+  }
 });
 test("restart rejects a replacement that would require compatibility beside another host before stopping", async t => {
   const f = await fixture(t);
@@ -249,6 +277,7 @@ test("a failed stop is not followed by a new launch; saved menu state can still 
 });
 test("quick-test source comparison uses its saved choices instead of the bound profile", async (t) => {
   const f = await fixture(t);
+  const inspect = t.mock.method(f.worlds, "validateAssets");
   await f.sessions.stop(f.worker.session.id);
   let catalog = await f.mods.list();
   await f.mods.addDirectories([f.old, f.next], catalog.revision);
@@ -273,6 +302,7 @@ test("quick-test source comparison uses its saved choices instead of the bound p
     token: status.token,
   });
   assert.equal(f.sessions.current.session.quickTest, true);
+  assert.equal(inspect.mock.callCount(), 0);
   assert.equal(
     f.sessions.current.sourceSnapshot.config.included_mod_dirs[0].path,
     f.next,

@@ -127,6 +127,12 @@ test("public config never returns unknown secret fields and rejects stale settin
   const worlds=new WorldLibrary(store,path.join(root,"worlds"),{createImportProfile:name=>profiles.create(name)});
   const source=path.join(root,"source");await fs.mkdir(path.join(source,"db"),{recursive:true});await fs.writeFile(path.join(source,"level.dat"),levelData());await fs.writeFile(path.join(source,"db","sample"),"progress");
   const r=new AutomationRouter({sessions:{workers:[]},debug:{snapshot:()=>({sessions:[]})},worlds,profiles,store});
+  const view = json(await r.call("read_settings"));
+  assert.equal(view.settings.WorldListView, false);
+  const changed = json(await r.call("update_settings", { revision:view.revision, patch:{ WorldListView:true } }));
+  assert.equal(changed.settings.WorldListView, true);
+  await assert.rejects(r.call("update_settings", { revision:changed.revision, patch:{ WorldListView:"list" } }), /参数/);
+  await assert.rejects(r.call("update_settings", { revision:view.revision, patch:{ WorldListView:false } }), /设置已变化/);
   const before=(await worlds.list()).worlds.length;await r.call("inspect_world_source",{source});assert.equal((await worlds.list()).worlds.length,before);
   const args={instanceId:r.instanceId,requestId:"one",name:"test",source,confirmed:true};
   const first=json(await r.call("import_world",args));assert.deepEqual(json(await r.call("import_world",args)),first);
