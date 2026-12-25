@@ -117,14 +117,14 @@ class ClientJoiner {
     worker.log("system", "[自动联机] " + message);
     this.sessions.publish();
   }
-  launch(hostSessionId, name) {
+  launch(hostSessionId, name, options) {
     const operation = (async () => {
       const playerName = menuPlayerName(name);
       if (this.pendingNames.has(playerName))
         throw Error("同名客户端正在启动，请等待完成或使用不同玩家名");
       this.pendingNames.add(playerName);
       try {
-        return await this.startJoin(hostSessionId, playerName);
+        return await this.startJoin(hostSessionId, playerName, options);
       } finally {
         this.pendingNames.delete(playerName);
       }
@@ -135,8 +135,14 @@ class ClientJoiner {
       .catch(() => {});
     return operation;
   }
-  async startJoin(hostSessionId, name) {
+  async startJoin(hostSessionId, name, { background } = {}) {
     if (this.closing) throw Error("工具箱正在关闭");
+    const checkVerification = () => {
+      if (this.sessions.isolation?.verification && (this.sessions.isolation.verification.current ||
+          this.sessions.pendingStarts.some(entry => entry.worldId || entry.verifyHost)))
+        throw Error("存档正在启动或验证，请等待完成后再加入房间");
+    };
+    checkVerification();
     const target = this.host(hostSessionId),
       playerName = menuPlayerName(name),
       token = crypto.randomBytes(16).toString("hex");
@@ -171,8 +177,10 @@ class ClientJoiner {
       const expectedGameDigest = target.worker.session.engineDigest;
       if (!expectedGameDigest || expectedGameDigest !== context.engine?.digest)
         throw Error("房主游戏文件与启动时的构建不一致，请重新启动房主后再加入");
+      checkVerification();
       await this.hostCode(target, proofCode(token, "prepare"));
       prepared = true;
+      checkVerification();
       const state = await this.sessions.start(
         null,
         null,
@@ -180,6 +188,7 @@ class ClientJoiner {
         {
           debug: true,
           localJoin: true,
+          background,
           playerName,
           expectedGameDigest,
           preflight: checkStarting,

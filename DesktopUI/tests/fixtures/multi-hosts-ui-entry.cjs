@@ -16,6 +16,8 @@ if (process.env.DGN_LOCAL_JOIN_PROBE) {
   };
 }
 globalThis.dgnTestIsolation = {
+  verification: { current:null, cancel() {}, localProfiles:()=>[],
+    capabilities: require("../../electron/domains/client/engine-profiles.cjs").engineCapabilities },
   prepare: async (worldId) => {
     let child;
     return {
@@ -53,9 +55,9 @@ Module.prototype._compile = function (code, file) {
       const marker = "new ClientJoiner(launcher, debuggerService, runtimeRoot)";
       if (code.split(marker).length !== 2) throw Error("Client join fixture marker changed");
       code = code.replace(marker, "new ClientJoiner(launcher, debuggerService, runtimeRoot, { transport: globalThis.dgnLocalJoinProbe })");
-      const engineMarker = /\bengineInfo = inspectEngine\d*,/g;
+      const engineMarker = /\bengineInfo: \(file\) => verification\.inspect\(file\),/g;
       if ((code.match(engineMarker) || []).length !== 1) throw Error("Engine fixture marker changed");
-      code = code.replace(engineMarker, 'engineInfo = async () => ({ digest: "fixture", version: "3.10.0.436581", profile: { autoJoin: true, isolatedHost: true, isolatedClient: true } }),');
+      code = code.replace(engineMarker, 'engineInfo: async () => ({ digest: "fixture", version: "3.10.0.436581", profile: { autoJoin: true, isolatedHost: true, isolatedClient: true } }),');
       const workerMarker = "this.workers.push(worker);";
       if (code.split(workerMarker).length !== 2) throw Error("Worker fixture marker changed");
       code = code.replace(workerMarker, workerMarker + " globalThis.dgnFixtureSessions = this;");
@@ -63,7 +65,7 @@ Module.prototype._compile = function (code, file) {
     for (const [marker, replacement] of [
       ["query = queryProcesses,", "query = async () => [],"],
       [
-        "new HostIsolation(runtimeRoot, worlds, gameOptions)",
+        "new HostIsolation(runtimeRoot, worlds, gameOptions, { verification })",
         "globalThis.dgnTestIsolation",
       ],
     ]) {

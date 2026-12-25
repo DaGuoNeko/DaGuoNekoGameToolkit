@@ -91,7 +91,8 @@ async function ownedEndpoint(config, pid, discover = listeners) {
 async function withMcdk(worker, check, action, discover = listeners) {
   check();
   const config = worker.sourceSnapshot.config.mcp_server_config;
-  const url = await ownedEndpoint(config, worker.session.pid, discover);
+  const pid = worker.session.pid;
+  const url = await ownedEndpoint(config, pid, discover);
   const transport = new StreamableHTTPClientTransport(new URL(url), {
     reconnectionOptions: {
       maxRetries: 0,
@@ -103,9 +104,11 @@ async function withMcdk(worker, check, action, discover = listeners) {
       check();
       if (
         String(input) !== url ||
-        (await ownedEndpoint(config, worker.session.pid, discover)) !== url
+        (await ownedEndpoint(config, pid, discover)) !== url
       )
         throw Error("MCDK 目标已变化");
+      // 枚举系统监听端口期间可能切换世界或断开重连，发请求前复核。
+      check();
       return fetch(input, {
         ...init,
         redirect: "error",

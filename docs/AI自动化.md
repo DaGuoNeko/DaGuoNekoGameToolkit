@@ -14,6 +14,16 @@
 
 通过 `preview_world_launch.engineCapabilities` 查看单项准入。启动后 `client_readiness.engine` 分开报告当前构建的准入和运行时观测结果，后者包括调试连接、玩家、世界、窗口、隔离和本机入房阶段。未知构建的本机自动入房只能尝试，调试可用不会赋予独立主机或来宾权限。
 
+### MCDK 1.6.5 的会话工具
+
+- `launch_world`、`launch_client`、`launch_joined_client` 可以传 `background:true`。省略则沿用全局设置。后台会话不使用系统键鼠投递，工具箱继续管理自己的隔离和进程。会话就绪后核对 `list_clients` 返回的版本、后台标记、插件数量、sessionId 和 generation。
+- `client_input` 传 `sessionId`、`generation`、`op` 和 `args`，固定使用 `delivery=post`。先查询 `/help` 或 `/state`。按键用 `/key` 配合 `{"keys":"w","hold_ms":100}`，转向用 `/turn` 配合 `{"yaw":45,"pitch":0,"absolute":false}`。角度为整数。投递后通过游戏回读或截图确认效果。
+- `reload_client` 传 `action:"mcdk_scripts"` 获得 MCDK 逐模块回执，失败时检查返回的错误和堆栈。不要和自动热更新重复执行。自带行为包使用工具箱已有的 `action:"scripts"`。
+- `list_client_mcdk_tools` 列出运行中的工具和参数约定。内置版本由工具箱按固定名单标出 `source`。插件通过 `call_client_mcdk_tool` 定向调用，涉及重载或重启的名称仍走原保护。原生插件只能在桌面设置中添加并明确授权。
+- 对内置 1.6.5 的通用 `mc_input` 调用也默认后台投递。只有非后台会话可显式请求 `sendinput`，需确认桌面操作权限，不可跨请求留键。
+
+未登记的标准开发版首次启动主机可能先运行两个临时存档。`preview_world_launch.hostVerification` 提供验证状态，`toolbox_status.hostVerification` 显示当前进度。临时主机使用单独的调试桥，不会出现在业务会话列表。若 `launch_world` 或 `launch_client` 返回 `pending:true`，用完全相同的参数、`instanceId` 和 `requestId` 继续查询，收到 `client` 后再等待就绪。不要换 ID 重复启动。实际主机模式以 `list_clients.storageMode` 为准。
+
 `preview_world_launch` 可在不启动游戏的情况下检查存档的有效版本、版本来源、预计主机模式及阻塞原因。`toolbox_status.pendingStarts` 返回本工具箱的排队与准备状态。实际启动仍会核对模组加载清单、存档占用和配置，写操作继续显式绑定目标实例及会话。
 
 | 范围 | 新工具 | 约束 |

@@ -305,6 +305,33 @@ test("a live probe cannot promote an unknown engine based on readiness or a disp
   assert.equal(engine.allowed.autoJoin,"probe");
 });
 
+test("首次验证期间 MCP 返回排队状态，同一请求只启动一次并可取得最终结果",async t=>{
+  const {router}=fixture();
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const task=Promise.withResolvers();
+  let starts=0;
+  router.sessions.start=()=>{starts++;return task.promise;};
+  const version="3.11.0.123456";
+  const profile={version,digest:"a".repeat(64),isolatedHost:true,isolatedClient:false,adaptive:true};
+  router.sessions.isolation={verification:{
+    current:null,localProfiles:()=>[profile],
+    capabilities:require("../electron/domains/client/engine-profiles.cjs").engineCapabilities,
+  }};
+  const args={instanceId:router.instanceId,worldId:"world",requestId:"verify-once"};
+  const first=router.call("launch_world",args);
+  t.mock.timers.tick(20000);
+  assert.equal(json(await first).pending,true);
+  router.sessions.isolation.verification.current={version,message:"A"};
+  const status=json(await router.call("toolbox_status"));
+  assert.equal(status.hostVerification.message,"A");
+  assert.equal(status.capabilities.gameVersions.at(-1).isolatedClient,false);
+  assert(status.capabilities.isolatedHostGameVersions.includes(version));
+  task.resolve({selectedSession:"client2"});
+  const last=json(await router.call("launch_world",args));
+  assert.equal(last.client.sessionId,"client2");
+  assert.equal(starts,1);
+});
+
 test("automation publishes the same registered capabilities and immutable session identity", async () => {
   const { router, workers } = fixture();
   router.sessions.isolation = {};
@@ -461,6 +488,142 @@ test("automation routes logs/code/MCDK/stop to explicit client and rejects stale
     ),
   );
 });
+test("MCDK 后台输入定向投递，保留原始回执，查询和释放不附加批次参数", async () => {
+  const { router, calls, workers } = fixture();
+  const target = { sessionId: "client2", generation: 4 };
+  const worker = workers[1];
+  await assert.rejects(router.call("client_input", { ...target, op: "/state" }), /1\.6\.5/);
+  Object.assign(worker.session, { mcdkVersion: "1.6.5", background: true, pluginCount: 2 });
+  const client = json(await router.call("list_clients")).clients[1];
+  assert.equal(client.background, true);
+  assert.equal(client.mcdkVersion, "1.6.5");
+  assert.equal(client.pluginCount, 2);
+  const args = {
+    steps: [{ do: "click", at: [0.2, 0.3] }, { do: "turn", yaw: -90, pitch: 30, absolute: true }],
+    capture: "end",
+  };
+  const response = await router.call("client_input", { ...target, op: "/run", args });
+  assert.equal(response.content[0].type, "image");
+  assert.deepEqual(calls[0], ["proxy", "client2", {
+    name: "mc_input", arguments: {
+      op: "/run", args: { ...args, delivery: "post", restore_if_minimized: false },
+    },
+  }]);
+  assert.equal(args.delivery, undefined);
+  for (const op of ["/state", "/release-all", "/help"]) {
+    await router.call("client_input", { ...target, op });
+    assert.deepEqual(calls.at(-1)[2].arguments, { op, args: {} });
+  }
+  await router.call("call_client_mcdk_tool", {
+    ...target, name: "mc_input", arguments: { op: "/key", args: { keys: "w" } },
+  });
+  assert.deepEqual(calls.at(-1)[2].arguments.args, {
+    keys: "w", delivery: "post", restore_if_minimized: false,
+  });
+  worker.sourceSnapshot.config.mcp_server_config.enabled = false;
+  await assert.rejects(router.call("client_input", { ...target, op: "/state" }), /未开启/);
+});
+test("MCDK 后台调用与通用代理都不能改投桌面或错投其它会话", async () => {
+  const { router, workers, calls, bridges } = fixture();
+  Object.assign(workers[1].session, { mcdkVersion: "1.6.5", background: true });
+  const target = { sessionId: "client2", generation: 4 };
+  const raw = (op, args) => router.call("call_client_mcdk_tool", {
+    ...target, name: "mc_input", arguments: { op, args },
+  });
+  await assert.rejects(raw("/key", { keys: "a", delivery: "sendinput" }), /delivery=post/);
+  await assert.rejects(raw("/click", { restore_if_minimized: true }), /最小化/);
+  await assert.rejects(raw("/run", { steps: [{ do: "look", by: [4, 1] }] }), /turn/);
+  await assert.rejects(raw("/turn", { pitch: 100, absolute: true }), /角度/);
+  await assert.rejects(raw("/run", { steps: [{ do: "turn", yaw: 1.5 }] }), /整数/);
+  workers[1].session.background = false;
+  await assert.rejects(router.call("client_input", {
+    ...target, op: "/key", args: { keys: "a", delivery: "sendinput" },
+  }), /delivery=post/);
+  await assert.rejects(raw("/key", { keys: "a", delivery: "sendinput", focus: "keep" }), /前台/);
+  await assert.rejects(raw("/run", { steps:[],delivery:"sendinput",leave_held:true }), /跨请求/);
+  await assert.rejects(router.call("client_input", { ...target, op: "/state", generation: 3 }), /stale/);
+  assert.equal(calls.length, 0);
+  router.proxy = async (worker, check) => {
+    check();
+    bridges[1].minecraftPid++;
+    check();
+  };
+  await assert.rejects(raw("/turn", { yaw: 45 }), /WORLD_CHANGED/);
+});
+test("MCDK 显式桌面输入跨客户端互斥，后台投递可用，异常后释放互斥", async () => {
+  const { router, workers } = fixture();
+  for (const worker of workers) worker.session.mcdkVersion = "1.6.5";
+  const desktop = sessionId => router.call("call_client_mcdk_tool", {
+    sessionId, generation: 4, name: "mc_input",
+    arguments: { op: "/key", args: { keys: "a", delivery: "sendinput", focus: "require" } },
+  });
+  const gate = Promise.withResolvers();
+  router.proxy = async (worker, check, action) => {
+    check();
+    if (worker === workers[0]) return gate.promise;
+    return action.arguments.args.delivery;
+  };
+  const first = desktop("client1");
+  await assert.rejects(desktop("client2"), /CLIENT_BUSY/);
+  assert.equal(await router.call("client_input", {
+    sessionId: "client2", generation: 4, op: "/key", args: { keys: "a" },
+  }), "post");
+  gate.reject(Error("input failed"));
+  await assert.rejects(first, /input failed/);
+  assert.equal(await desktop("client2"), "sendinput");
+});
+test("后台投递期间同一客户端切换世界，拒绝继续投递；旧版工具保留既有参数",async()=>{
+  const {router,workers,bridges,calls}=fixture();
+  const target={sessionId:"client2",generation:4};
+  const raw=args=>router.call("call_client_mcdk_tool",{...target,name:"mc_input",arguments:{op:"/key",args}});
+  await raw({keys:"a"});
+  assert.deepEqual(calls.at(-1)[2].arguments,{op:"/key",args:{keys:"a"}});
+  await assert.rejects(raw({keys:"a",delivery:"post"}),/1\.6\.5/);
+  workers[1].session.mcdkVersion="1.6.5";
+  router.proxy=async (worker,check)=>{ bridges[1].stateSequence++; check(); };
+  await assert.rejects(raw({keys:"a"}),/WORLD_CHANGED/);
+});
+test("MCDK 精确重载只经调试控制器和匹配的桥接会话转发，保留失败堆栈", async () => {
+  const { router, workers, calls, bridges } = fixture();
+  const { DebugController } = require("../electron/debug/controller.cjs");
+  const args = { sessionId: "client2", generation: 4, action: "mcdk_scripts" };
+  Object.assign(router.debug, {
+    reload: DebugController.prototype.reload,
+    mcdkReload: target => router.reloadScripts(target),
+    profiles: new Map(), pickers: new Map(), queues: new Map(),
+  });
+  await assert.rejects(router.call("reload_client", args), /1\.6\.5/);
+  workers[1].session.mcdkVersion = "1.6.5";
+  router.debug.beforeReload = () => { throw Error("来源已变更"); };
+  await assert.rejects(router.call("reload_client", args), /来源已变更/);
+  router.debug.beforeReload = target => assert.deepEqual(target, { sessionId: "bridge2", generation: 4 });
+  router.debug.profiles.set("probe", { sessionId: "bridge2", status: "running" });
+  await assert.rejects(router.call("reload_client", args), /采样/);
+  router.debug.profiles.clear();
+  router.debug.pickers.set("bridge2", true);
+  await assert.rejects(router.call("reload_client", args), /拾取/);
+  router.debug.pickers.clear();
+  await assert.rejects(router.call("reload_client", { ...args, action: "world" }), /确认/);
+  for (const name of ["reload_scripts", "reload_game", "example_restart"]) {
+    await assert.rejects(router.call("call_client_mcdk_tool", {
+      sessionId: args.sessionId, generation: 4, name, arguments: {}, confirmed: true,
+    }), /reload_client/);
+  }
+  await assert.rejects(router.call("reload_client", { ...args, generation: 3 }), /stale/);
+  assert.equal(calls.length, 0);
+  const failure = {
+    isError: true, content: [{ type: "text", text: "Failed 1 module(s):\n  test: error\nTraceback" }],
+  };
+  router.proxy = async (worker, check, action) => {
+    check();
+    assert.equal(worker, workers[1]);
+    assert.deepEqual(action, { name: "reload_scripts", arguments: {} });
+    return failure;
+  };
+  assert.equal(await router.call("reload_client", args), failure);
+  bridges[1].mcdkPid++;
+  await assert.rejects(router.reloadScripts({ sessionId: "bridge2", generation: 4 }), /所属/);
+});
 test("launch retries deduplicate, preserve names, serialize starts and reject reused or old instance IDs", async () => {
   const { router, calls } = fixture();
   const args = {
@@ -507,6 +670,29 @@ test("launch retries deduplicate, preserve names, serialize starts and reject re
     null,
     { debug: true },
   ]);
+});
+test("MCP 三类启动均保留显式后台选择，省略时沿用设置，重试不可更改参数", async () => {
+  const { router, calls } = fixture();
+  router.joiner = { async launch(host, name, options) {
+    calls.push(["join", host, name, options]);
+    return "client2";
+  } };
+  for (const [name, fields] of [
+    ["launch_world", { worldId: "world" }],
+    ["launch_client", { playerName: "Guest", mode: "debug" }],
+    ["launch_joined_client", { playerName: "Guest", hostSessionId: "client1" }],
+  ]) {
+    const args = { instanceId: router.instanceId, requestId: name, ...fields };
+    await router.call(name, args);
+    assert.equal(Object.hasOwn(calls.at(-1).at(-1), "background"), false);
+    await assert.rejects(router.call(name, { ...args, background: true }), /requestId/);
+    for (const background of [true, false]) {
+      await router.call(name, { ...args, requestId: name + background, background });
+      assert.equal(calls.at(-1).at(-1).background, background);
+    }
+    await assert.rejects(router.call(name, { ...args, background: "true" }), /参数无效/);
+  }
+  assert.equal(calls.length, 9);
 });
 test("port selection avoids conflicts and proxy refuses ports owned by another process", async (t) => {
   const server = net.createServer();
@@ -677,26 +863,53 @@ test("authenticated loopback bridge + real SDK stdio client supports offline too
   assert.equal((await findForeground(registry)).state, "disabled");
   assert.deepEqual((await client.listTools()).tools.map(t => t.name), require("../electron/domains/automation/automation-tools.cjs").tools.map(t => t.name));
 });
-test("MCDK proxy performs real HTTP initialize/list/call and preserves image content", async (t) => {
+test("MCDK proxy performs real HTTP initialize/list/call for native and plugin tools", async (t) => {
   const http = require("node:http");
   const transports = new Set();
+  const invoked = [];
+  let listed = false;
   const httpServer = http.createServer(async (req, res) => {
     const server = new Server(
       { name: "fake-mcdk", version: "1" },
       { capabilities: { tools: {} } },
     );
-    server.setRequestHandler(ListToolsRequestSchema, async () => ({
-      tools: [
+    server.setRequestHandler(ListToolsRequestSchema, async () => {
+      listed = true;
+      return { tools: [
         {
           name: "capture_game_window",
           description: "fixture",
           inputSchema: { type: "object", additionalProperties: false },
         },
-      ],
-    }));
-    server.setRequestHandler(CallToolRequestSchema, async () => ({
-      content: [{ type: "image", mimeType: "image/png", data: "AA==" }],
-    }));
+        {
+          name: "mc_input",
+          inputSchema: {
+            type: "object", properties: { op: { type: "string" }, args: { type: "object" } },
+            required: ["op"], additionalProperties: false,
+          },
+        },
+        {
+          name: "example.greet",
+          description: "runtime plugin",
+          inputSchema: {
+            type: "object", properties: { who: { type: "string" } },
+            required: ["who"], additionalProperties: false,
+          },
+        },
+      ] };
+    });
+    server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
+      invoked.push(params.name);
+      if (params.name === "example.greet") return {
+        content: [{ type: "text", text: params.arguments.who }],
+        structuredContent: { who: params.arguments.who },
+      };
+      if (params.name === "mc_input") return {
+        content: [{ type: "text", text: "dispatched" }],
+        structuredContent: { ok: true, op: params.arguments.op, data: params.arguments.args },
+      };
+      return { content: [{ type: "image", mimeType: "image/png", data: "AA==" }] };
+    });
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
     });
@@ -738,4 +951,33 @@ test("MCDK proxy performs real HTTP initialize/list/call and preserves image con
   );
   assert.equal(response.content[0].type, "image");
   assert(checked >= 4);
+  const { router, workers, bridges } = fixture();
+  const target = { sessionId: "client2", generation: 4 };
+  workers[1].sourceSnapshot = worker.sourceSnapshot;
+  workers[1].session.mcdkVersion = "1.6.5";
+  router.proxy = (selected, check, action) => withMcdk(selected, check, action,
+    async () => [{ host: "127.0.0.1", port, pid: workers[1].session.pid }]);
+  const list = json(await router.call("list_client_mcdk_tools", target));
+  assert.deepEqual(list.tools.map(tool => tool.source), ["builtin", "builtin", "plugin"]);
+  const input = await router.call("client_input", { ...target, op: "/turn", args: { yaw: 60 } });
+  assert.deepEqual(input.structuredContent, {
+    ok: true, op: "/turn", data: { yaw: 60, delivery: "post", restore_if_minimized: false },
+  });
+  const plugin = { ...target, name: "example.greet", arguments: { who: "玩家" } };
+  const reply = await router.callPlugin(plugin);
+  assert.deepEqual(reply.structuredContent, plugin.arguments);
+  assert.equal(reply.content[0].text, "玩家");
+  await assert.rejects(router.callPlugin({ ...plugin, arguments: { who: 42 } }), /参数无效/);
+  await assert.rejects(router.callPlugin({ ...plugin, name: "not.loaded" }), /没有此/);
+  await assert.rejects(router.callPlugin({ ...plugin, name: "capture_game_window" }), /只允许/);
+  await assert.rejects(router.callPlugin({ ...plugin, name: "reload_scripts" }), /只允许/);
+  await assert.rejects(router.callPlugin({ ...plugin, sessionId: "client1" }), /1\.6\.5/);
+  // 列完工具、准备发送 tools/call 时客户端重连，端口和 PID 都没变。
+  listed = false;
+  router.proxy = (selected, check, action) => withMcdk(selected, check, action, async () => {
+    if (listed) bridges[1].connectionGeneration++;
+    return [{ host: "127.0.0.1", port, pid: workers[1].session.pid }];
+  });
+  await assert.rejects(router.callPlugin(plugin), /stale/);
+  assert.deepEqual(invoked, ["capture_game_window", "mc_input", "example.greet"]);
 });

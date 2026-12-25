@@ -11,8 +11,7 @@ const {
   isolatedClientEngineVersion,
   unsupportedGameReason,
 } = require("./host-isolation-support.cjs");
-const MCDK_HASH =
-  "2cd4348c05a1b3855f4397526a9c4c3deea359d2e57f07a61e2669bd5b47349b";
+const { MCDK_HASH } = require("./mcdk-runtime.cjs");
 const same = (a, b) =>
   path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
 async function stat(file) {
@@ -82,9 +81,11 @@ class HostIsolation {
     {
       base = path.join(os.homedir(), "DgnGameToolkitHosts"),
       reserve = reserveIsolation,
+      verification = null,
+      probeEngine = null,
     } = {},
   ) {
-    Object.assign(this, { runtime, worlds, gameOptions, base, reserve });
+    Object.assign(this, { runtime, worlds, gameOptions, base, reserve, verification, probeEngine });
     this.hashes = new Map();
   }
   async digest(file) {
@@ -197,6 +198,7 @@ class HostIsolation {
           )
             throw Error("游戏或启动器已变化");
           return lease.spawn(exe, {
+            background: args.includes("--background"),
             cwd: options.cwd,
             env: { ...options.env, ...env },
           });
@@ -219,14 +221,28 @@ class HostIsolation {
         reason: "当前使用自定义启动器；请在设置中恢复内置启动器后重新启动",
       };
     const gameHash = await this.digest(config.game_executable_path);
-    const version = isolatedEngineVersion(gameHash);
+    let version = isolatedEngineVersion(gameHash);
+    let hostVerification;
+    if (this.probeEngine) {
+      // 仅临时验收实例可使用尚未通过的构建。真实存档实例只读已验收结果。
+      if (!allowPrivate || !same(this.probeEngine.file, config.game_executable_path) ||
+          gameHash !== this.probeEngine.digest || !this.probeEngine.profile?.adaptive)
+        throw Error("独立主机测试构建与指定程序不匹配");
+      version = this.probeEngine.version;
+    } else if (!version && allowPrivate && this.verification) {
+      const engine = await this.verification.inspect(config.game_executable_path);
+      if (engine.digest !== gameHash) throw Error("游戏程序在隔离检查期间变化，请重试");
+      hostVerification = engine.profile?.hostVerification;
+      if (hostVerification?.status === "passed") version = engine.version;
+    }
     return {
       gameHash,
       version,
+      ...(hostVerification ? { hostVerification } : {}),
       reason: !allowPrivate
         ? "设置中的“启用独立主机”已关闭，请开启后重新启动存档"
         : !version
-          ? unsupportedGameReason(config.game_executable_path)
+          ? hostVerification?.message || unsupportedGameReason(config.game_executable_path)
           : null,
     };
   }
@@ -242,6 +258,10 @@ class HostIsolation {
     // Preserve legacy/custom launcher compatibility, but never allow it to run
     // a second host by pretending that its shared deployment is isolated.
     const assessment = await this.assess(config, launcher, allowPrivate);
+    if (this.probeEngine && (assessment.reason || !assessment.version || worlds !== this.worlds))
+      throw Error("临时验收必须使用专属存档及独立环境");
+    if (assessment.hostVerification?.status === "passed")
+      await this.verification.checkRuntime();
     if (!assessment.gameHash) return null;
     const gameHash = assessment.gameHash;
     const privateHost = !assessment.reason;
@@ -391,12 +411,15 @@ class HostIsolation {
           ? this.gameOptions.prepareIsolated(optionsFile, runtimeOverrides)
           : this.gameOptions.prepare(runtimeOverrides),
         spawn: async (exe, args, options) => {
+          if (assessment.hostVerification?.status === "passed")
+            await this.verification.checkRuntime();
           if (
             (await this.digest(config.game_executable_path)) !== gameHash ||
             (await this.digest(exe)) !== MCDK_HASH
           )
             throw Error("游戏或启动器已变化");
           return lease.spawn(exe, {
+            background: args.includes("--background"),
             cwd: options.cwd,
             env: { ...options.env, ...env },
           });

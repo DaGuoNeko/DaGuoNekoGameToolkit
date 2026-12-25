@@ -17,7 +17,9 @@ const { pathToFileURL } = require("node:url");
 const { WorkspaceStore, Launcher, atomicWrite } = require("./services.cjs");
 const { defaultRoot, registerForeground } = require("./domains/automation/foreground-instance.cjs");
 const { discoverGames } = require("./domains/game/discovery.cjs");
-const { inspectEngine, profilesForDiscovery } = require("./domains/client/engine-profiles.cjs");
+const { profilesForDiscovery } = require("./domains/client/engine-profiles.cjs");
+const { HostVerification } = require("./host-verification.cjs");
+const { runHostProbe } = require("./host-isolation-probe.cjs");
 const { GameLogs } = require("./domains/game/game-logs.cjs");
 const { DebugController } = require("./debug/controller.cjs");
 const { InspectorWindow, inspectorMethods } = require("./inspector-window.cjs");
@@ -106,6 +108,8 @@ const gameProcesses = new GameProcesses({
   },
 });
 const profiles = new Profiles(store);
+const { McdkPlugins } = require("./domains/profiles/mcdk-plugins.cjs");
+const mcdkPlugins = new McdkPlugins(dataRoot, safeStorage);
 const { UiDocuments } = require("./domains/editor/ui-editor.cjs");
 const uiDocuments = new UiDocuments(dataRoot);
 const { EditorEngine } = require("./domains/editor/editor-engine.cjs");
@@ -384,8 +388,29 @@ async function dispatch(method, args, source = win) {
       return debuggerService.snapshot();
     case "debug.refresh":
       return debuggerService.refresh();
-    case "debug.reload":
-      return debuggerService.reload(args);
+    case "debug.reload": {
+      const result = await debuggerService.reload(args);
+      if (args.action !== "mcdk_scripts") return result;
+      return {
+        report: result.content.filter(c => c.type === "text").map(c => c.text).join("\n"),
+        isError: result.isError === true,
+      };
+    }
+    case "debug.mcdkInput":
+    case "debug.mcdkTools":
+    case "debug.mcdkCall": {
+      const { worker, bridge } = reloadSources.target(args);
+      if (!worker || bridge.connectionGeneration !== args.generation)
+        throw Error("调试会话已变化，请重新选择客户端");
+      const target = {sessionId:worker.session.id, generation:args.generation};
+      const router = automation.router;
+      if (method === "debug.mcdkInput")
+        return router.call("client_input", {...target, op:args.op, args:args.args || {}});
+      if (method === "debug.mcdkCall")
+        return router.callPlugin({...target, name:args.name, arguments:args.arguments});
+      const result = await router.call("list_client_mcdk_tools", target);
+      return JSON.parse(result.content[0].text);
+    }
     case "debug.sources":
       return reloadSources.status(args);
     case "debug.restartLatest":
@@ -600,6 +625,27 @@ async function dispatch(method, args, source = win) {
     }
     case "project.backup":
       return store.readBackup(args.id);
+    case "mcdk-plugins.list":
+      return mcdkPlugins.list();
+    case "mcdk-plugins.add": {
+      const selection = await dialog.showOpenDialog(win, {
+        title:"选择可信来源的 plugin.json 或 Windows x64 插件 DLL",
+        properties:["openFile"], filters:[{name:"MCDK 插件",extensions:["json","dll"]}],
+      });
+      if (selection.canceled) return null;
+      return mcdkPlugins.add(args.revision, selection.filePaths[0]);
+    }
+    case "mcdk-plugins.update":
+      return mcdkPlugins.update(args, async detail => {
+        const answer = await dialog.showMessageBox(win, {
+          type:"warning", title:"启用 MCDK 原生插件",
+          message:"确认信任此插件并允许它在本机执行代码？",
+          detail, buttons:["取消","信任并启用"], defaultId:0, cancelId:0,
+        });
+        return answer.response === 1;
+      });
+    case "mcdk-plugins.remove":
+      return mcdkPlugins.remove(args);
     case "games.discover": {
       const roots = Array.isArray(args.roots) ? args.roots : undefined;
       if (roots)
@@ -626,7 +672,7 @@ async function dispatch(method, args, source = win) {
       });
       for (const game of result.games) {
         try {
-          const engine = await inspectEngine(game.path);
+          const engine = await launcher.engineInfo(game.path);
           Object.assign(game, {
             engineVersion: engine.version,
             engineProfile: engine.profile,
@@ -644,8 +690,10 @@ async function dispatch(method, args, source = win) {
     case "games.inspect": {
       if (typeof args.path !== "string" || !/\.exe$/i.test(args.path))
         throw Error("请选择游戏 EXE");
-      return inspectEngine(args.path);
+      return launcher.engineInfo(args.path);
     }
+    case "games.verifyHost":
+      return launcher.verifyHost(args.path);
     case "games.supported":
       return profilesForDiscovery();
     case "project.read":
@@ -1390,7 +1438,8 @@ async function dispatch(method, args, source = win) {
         throw Error("不支持的退出操作");
       if (!closeRequested) return false;
       if (args.action === "exit") {
-        if (launcher.starting) throw Error("正在准备启动，请稍后再退出");
+        if (launcher.isolation.verification.current) launcher.beginShutdown();
+        else if (launcher.starting) throw Error("正在准备启动，请稍后再退出");
         await architectureImport.dispose();
         await worldActions.dispose();
         await rooms.shutdown();
@@ -1530,6 +1579,23 @@ else {
         },
       );
       await worlds.migrateProfiles();
+      const verification = new HostVerification({
+        runtime: runtimeRoot, dataRoot, protection: safeStorage,
+        onError: reportBackgroundError,
+        probe: async options => {
+          const workers = launcher.workers.filter(w => w.session?.running);
+          try {
+            for (const process of await gameProcesses.conflicts(options.engine.file))
+              if (!(await verifiedWorker(workers, process)))
+                throw Error("存在共享或未确认归属的游戏进程，请保存退出后重新验证");
+          } catch (error) {
+            error.stopLaunch = true;
+            throw error;
+          }
+          return runHostProbe(options);
+        },
+      });
+      await verification.load();
       launcher = new Sessions(
         store,
         path.join(
@@ -1544,7 +1610,9 @@ else {
           profiles,
           gameOptions,
           modLibrary,
-          isolation: new HostIsolation(runtimeRoot, worlds, gameOptions),
+          engineInfo: file => verification.inspect(file),
+          mcdkPlugins,
+          isolation: new HostIsolation(runtimeRoot, worlds, gameOptions, { verification }),
           menuName: new MenuName(runtimeRoot),
           detectPids: (file) => gameProcesses.pids(file),
         },
@@ -1671,6 +1739,7 @@ else {
         }),
         { onError: reportBackgroundError },
       );
+      debuggerService.mcdkReload = context => automation.router.reloadScripts(context);
       await installAutomation(
         dataRoot,
         path.join(__dirname, "toolbox-mcp.cjs"),
@@ -1910,6 +1979,7 @@ else {
   app.on("will-quit", (event) => {
     if (!closing && launcher) {
       event.preventDefault();
+      if (launcher.isolation.verification.current) launcher.beginShutdown();
       const cleanup = async () => {
         const failures = [];
         const steps = [

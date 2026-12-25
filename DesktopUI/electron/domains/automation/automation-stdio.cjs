@@ -110,7 +110,7 @@ const server = new Server(
       "大果喵工具箱负责多客户端生命周期与定向路由，原 mcdk_game 保留。先 toolbox_status/list_clients 确认 instanceId、sessionId 与 generation。" +
       localMultiplayer.guidance +
       localMultiplayer.remoteRooms +
-      "launch_client 保留主菜单，自动入房优先 launch_joined_client。代码/重载/输入超时结果未知，禁止自动重放；多客户端键鼠共享桌面焦点，输入操作串行。关闭前保存游戏。",
+      "launch_client 保留主菜单，自动入房优先 launch_joined_client。内置 MCDK 1.6.5 用 client_input 后台投递，视角用 /turn，精确重载用 reload_client 的 mcdk_scripts。各客户端的桌面键鼠仍需串行操作。代码/重载/输入超时结果未知，禁止自动重放。关闭前保存游戏。",
   },
 );
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));

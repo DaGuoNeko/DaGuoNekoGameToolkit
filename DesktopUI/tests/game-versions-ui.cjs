@@ -25,6 +25,8 @@ const { testResultsRoot } = require("./fixtures/artifacts.cjs");
       args: ["tests/fixtures/game-versions-ui-entry.cjs"],
       env: {
         ...process.env,
+        LOCALAPPDATA: path.join(root, "local"),
+        APPDATA: path.join(root, "roaming"),
         DGN_GAME_HEADLESS: "1",
         DGN_GAME_DATA_DIR: data,
         DGN_GAME_VERSIONS_ROOT: path.join(root, "games"),
@@ -85,7 +87,8 @@ const { testResultsRoot } = require("./fixtures/artifacts.cjs");
         ),
       games[1],
     );
-    assert.match(await page.getByText(/^当前选择：/).innerText(), /未验证构建/);
+    await page.getByText(/^当前选择：.*未验证构建/).waitFor();
+    assert.equal(await page.getByRole("button", { name: "立即验证", exact: true }).count(), 0);
     const unsupported = await page.evaluate(
       (p) => window.toolkit.call("games.inspect", { path: p }),
       games[1],
@@ -108,9 +111,37 @@ const { testResultsRoot } = require("./fixtures/artifacts.cjs");
         .inputValue(),
       games[1],
     );
+    // 未登记的 MCStudio 构建只做只读检查，不运行测试 EXE。
+    const candidate = path.join(root, "MCStudioDownload", "game", "MinecraftPE_Netease", "9.9.9.999999", "Minecraft.Windows.exe");
+    await fs.mkdir(path.dirname(candidate), { recursive: true });
+    await fs.writeFile(candidate, "fixture pending host verification");
+    const settings = patch => page.evaluate(args => window.toolkit.call("settings.update", args), patch);
+    await settings({ GamePath: candidate });
+    const verify = page.getByRole("button", { name: "立即验证", exact: true });
+    await verify.waitFor();
+    assert(await verify.isEnabled());
+    await page.getByText(/首次启动存档时.*两个临时存档.*关闭.*指纹.*共享兼容模式/).waitFor();
+    await page.getByRole("button", { name: "查找已安装版本", exact: true }).click();
+    const results = page.getByRole("combobox", { name: "发现结果", exact: true });
+    await results.filter({ hasText: /9\.9\.9\.999999 · 独立主机待验证 · 本机联机需探测/ }).waitFor();
+    await page.getByRole("combobox", { name: "版本筛选", exact: true }).click();
+    await page.getByRole("option", { name: "独立主机：仅显示已验证版本", exact: true }).click();
+    assert(await results.isDisabled());
+    const isolation = page.getByLabel("启用独立主机", { exact: true });
+    await isolation.uncheck();
+    await verify.waitFor({ state: "hidden" });
+    await isolation.check();
+    await verify.waitFor();
+    await settings({ LauncherPath: games[0] });
+    await verify.waitFor({ state: "hidden" });
+    await page.getByRole("button", { name: "使用内置启动器", exact: true }).click();
+    await verify.waitFor();
+    const pending = await page.evaluate(p => window.toolkit.call("games.inspect", { path: p }), candidate);
+    assert.equal(pending.profile.hostVerification.status, "pending");
+    assert.equal(pending.profile.isolatedHost, false);
     assert.deepEqual(errors, []);
     console.log(
-      "PASS game version UI/IPC: matrix, unverified filter, manual selection and persistence",
+      "PASS game version UI/IPC: matrix, filters, saved selection and host verification eligibility",
     );
   } finally {
     if (app) await app.close();

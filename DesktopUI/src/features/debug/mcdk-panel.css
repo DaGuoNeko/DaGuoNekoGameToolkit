@@ -1,0 +1,66 @@
+.mcdk-panel {
+  overflow-wrap: anywhere;
+}
+.mcdk-panel .debug-split {
+  align-items: start;
+}
+.mcdk-panel .debug-card > header,
+.mcdk-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.mcdk-panel .debug-card > header:not(:first-child) {
+  border-top: 1px solid var(--line);
+}
+.mcdk-form {
+  padding: 16px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+}
+.mcdk-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(130px, 100%), 1fr));
+  gap: 12px;
+}
+.mcdk-panel .field {
+  margin: 0;
+}
+.mcdk-panel textarea {
+  font-family: Consolas, "Microsoft YaHei UI", monospace;
+}
+.mcdk-panel .muted {
+  font-size: 12px;
+  line-height: 1.6;
+}
+.mcdk-actions > span {
+  flex: 1 1 160px;
+}
+.mcdk-panel > .mcdk-receipt {
+  margin-top: 12px;
+}
+.mcdk-panel .debug-card > .mcdk-receipt,
+.mcdk-panel .debug-card > .error-box {
+  margin: 0 16px 16px;
+}
+.mcdk-receipt details {
+  margin-top: 8px;
+}
+.mcdk-receipt img {
+  max-width: 100%;
+  max-height: 40vh;
+}
+.mcdk-panel .debug-json,
+.mcdk-reload-report .debug-json {
+  margin: 8px 0 0;
+  max-height: min(230px, 25vh);
+  font-size: 12px;
+}
+.mcdk-reload-report {
+  margin-top: 6px;
+  min-width: 0;
+  overflow: auto;
+}

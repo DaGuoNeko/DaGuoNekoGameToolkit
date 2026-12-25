@@ -59,7 +59,7 @@ test(
     let gameHash;
     isolation.digest = async (file) =>
       file === launcher
-        ? "2cd4348c05a1b3855f4397526a9c4c3deea359d2e57f07a61e2669bd5b47349b"
+        ? require("../electron/mcdk-runtime.cjs").MCDK_HASH
         : gameHash;
     const clients = [];
     for (const name of ["a", "b"]) {

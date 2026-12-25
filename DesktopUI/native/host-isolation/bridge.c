@@ -14,7 +14,7 @@
 #include "MinHook.h"
 typedef struct { HANDLE process, thread, job, gate; DWORD pid, error; } DgnProcess;
 _Static_assert(sizeof(DgnProcess)==40,"Unexpected x64 process ABI");
-__declspec(dllexport) DWORD WINAPI DgnIsolationVersion(void){return 1;}
+__declspec(dllexport) DWORD WINAPI DgnIsolationVersion(void){return 2;}
 static HMODULE selfModule;
 static WCHAR roaming[32768], localData[32768], lowData[32768], gameExe[32768], launcherExe[32768], dllPath[32768];
 static LONG initialized;
@@ -131,7 +131,7 @@ __declspec(dllexport) DWORD WINAPI DgnIsolateInit(void *unused){
  }
  if(!ok||!installWorldView())return 105;return MH_EnableHook(MH_ALL_HOOKS)==MH_OK?0:106;
 }
-__declspec(dllexport) BOOL WINAPI DgnSpawn(LPCWSTR exe,LPCWSTR cwd,void *env,LPCWSTR outName,LPCWSTR errName,DgnProcess *out){
+__declspec(dllexport) BOOL WINAPI DgnSpawn(LPCWSTR exe,LPCWSTR cwd,void *env,LPCWSTR outName,LPCWSTR errName,BOOL background,DgnProcess *out){
  ZeroMemory(out,sizeof(*out));
  // This entry is used by the toolbox worker only. Remote processes call Init.
  if(!GetModuleFileNameW(selfModule,dllPath,32768)){out->error=GetLastError();return FALSE;}
@@ -148,8 +148,10 @@ __declspec(dllexport) BOOL WINAPI DgnSpawn(LPCWSTR exe,LPCWSTR cwd,void *env,LPC
  JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;ZeroMemory(&limits,sizeof(limits));limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
  if(!SetInformationJobObject(job,JobObjectExtendedLimitInformation,&limits,sizeof(limits)))goto finish;
  if(!UpdateProcThreadAttribute(si.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_JOB_LIST,&job,sizeof(job),NULL,NULL))goto finish;
- WCHAR command[32768];if(lstrlenW(exe)>32760){SetLastError(ERROR_FILENAME_EXCED_RANGE);goto finish;}
- command[0]=L'"';lstrcpyW(command+1,exe);lstrcatW(command,L"\"");
+ // 仅附加内置启动模式的固定参数。存档和启动器仍在本工具的同一 Job 内。
+ LPCWSTR suffix=background ? L"\" run --background --hot-reload" : L"\"";
+ WCHAR command[32768];if(2+lstrlenW(exe)+lstrlenW(suffix)>32768){SetLastError(ERROR_FILENAME_EXCED_RANGE);goto finish;}
+ command[0]=L'"';lstrcpyW(command+1,exe);lstrcatW(command,suffix);
  if(!CreateProcessW(exe,command,NULL,NULL,TRUE,CREATE_SUSPENDED|CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT|EXTENDED_STARTUPINFO_PRESENT,env,cwd,&si.StartupInfo,&pi))goto finish;
  out->gate=prepareStartup(pi.hProcess,pi.hThread);if(!out->gate)goto finish;
  out->process=pi.hProcess;out->thread=pi.hThread;out->job=job;out->pid=pi.dwProcessId;ok=TRUE;

@@ -225,6 +225,38 @@ test("offline copying holds the LevelDB file against other writers and releases 
     await assert.rejects(fs.stat(missingDb), {code:"ENOENT"});
   } finally { await lease.stop(); }
 });
+test("内置 MCDK 后台启动经过自有 Job 和目录重定向，不启用 Lane", {skip:process.platform !== "win32",timeout:30000}, async t => {
+  const root=await temp(t), runtime=path.resolve("runtime"), exe=path.join(runtime,"mcdk.exe");
+  const probe=path.resolve("native/host-isolation/build/isolation-probe.exe");
+  try { await fs.access(probe); } catch { t.skip("Build native isolation probe first"); return; }
+  const {MCDK_HASH}=require("../electron/mcdk-runtime.cjs");
+  assert.equal(crypto.createHash("sha256").update(await fs.readFile(exe)).digest("hex"),MCDK_HASH);
+  const game=path.join(root,"Game.exe"), roaming=path.join(root,"Roaming"), local=path.join(root,"Local"), low=path.join(root,"Low");
+  for (const dir of [roaming,local,low]) await fs.mkdir(dir);
+  await fs.copyFile(probe,game);
+  await fs.writeFile(path.join(root,".mcdev.json"),JSON.stringify({
+    game_executable_path:game,auto_join_game:false,include_debug_mod:false,
+    included_mod_dirs:[],pack_link_mode:"global",world_source_path:null,
+  }));
+  const lease=await reserveIsolation(runtime,"Local\\DgnHost-test-"+crypto.randomUUID(),null);
+  t.after(()=>lease.stop());
+  const child=await lease.spawn(exe,{cwd:root,background:true,env:{
+    SystemRoot:process.env.SystemRoot,PATH:path.join(process.env.SystemRoot,"System32"),
+    TEMP:local,TMP:local,USERPROFILE:root,APPDATA:roaming,LOCALAPPDATA:local,
+    MCDEV_IS_PLUGIN_ENV:"1",MCDEV_OUTPUT_MODE:"1",MCDEV_IS_SUBPROCESS_MODE:"1",
+    DGN_ISO_ROAMING:roaming,DGN_ISO_LOCAL:local,DGN_ISO_LOW:low,
+    DGN_ISO_GAME:game,DGN_ISO_MCDK:exe,DGN_ISO_DLL:path.join(runtime,"native/dgn-host-isolation.dll"),
+  }});
+  const ended=new Promise(resolve=>child.once("close",resolve));
+  child.start();
+  assert.equal(await ended,0);
+  const record=JSON.parse(await fs.readFile(path.join(root,".mcdev/sessions/default.json"),"utf8"));
+  assert.equal(record.mcdkPid,child.pid);
+  assert.equal(record.exitCode,0);
+  assert.equal(record.launch.background,true);
+  assert.equal(record.launch.hotReload,true);
+  assert(!record.lane && !record.laneRoot);
+});
 test("native world mapping preserves original packs and redirects runtime files in launcher and game", { skip: process.platform !== "win32" }, async (t) => {
   const root = await temp(t), probe = path.resolve("native/host-isolation/build/isolation-probe.exe");
   try { await fs.access(probe); } catch { t.skip("Build native isolation probe first"); return; }

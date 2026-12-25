@@ -1,6 +1,8 @@
 # 大果喵游戏工具箱
 
-**DaGuoNeko Game Toolkit · 0.2.1**
+**DaGuoNeko Game Toolkit · 0.3.0**
+
+[0.3.0 更新说明](docs/releases/0.3.0.md)
 
 面向网易《我的世界》模组开发的 Windows x64 桌面工具。提供存档与启动配置管理、项目任务日志、多客户端测试、运行日志、脚本热更新、UI 调试、性能分析、AI 多会话控制和公开版本更新，无需打开 VS Code。
 
@@ -16,7 +18,7 @@
 |---|---|
 | 桌面界面 | Electron 44.5.1、React 19.3.0、JavaScript/JSX 和 CSS |
 | 本机服务 | Node.js、受限 preload/IPC、配置与存档服务、Sessions 多会话管理 |
-| 游戏连接 | 内置官方 MCDK v1.6.1、Host Bridge、MCP SDK |
+| 游戏连接 | 内置官方 MCDK v1.6.5、Host Bridge、MCP SDK |
 | 原生辅助 | Windows C/汇编桥、C# 网络助手、C++/WebAssembly 布局内核 |
 | 构建与验证 | esbuild、Electron Packager、Node test runner、Playwright |
 

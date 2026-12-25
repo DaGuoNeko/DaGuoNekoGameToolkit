@@ -40,7 +40,7 @@ listen((message) => {
       const lib = koffi.load(
         path.join(runtime, "native/dgn-host-isolation.dll"),
       );
-      if(lib.func("DgnIsolationVersion","uint32_t",[])()!==1)throw Error("独立主机运行库版本不匹配，请完整解压新版工具箱");
+      if(lib.func("DgnIsolationVersion","uint32_t",[])()!==2)throw Error("独立主机运行库版本不匹配，请完整解压新版工具箱");
       const Process = koffi.struct("DgnProcess", {
         process: "void *",
         thread: "void *",
@@ -56,6 +56,7 @@ listen((message) => {
           "void *",
           "str16",
           "str16",
+          "int32_t",
           koffi.out(koffi.pointer(Process)),
         ]),
         resume: lib.func("DgnResume", "bool", [koffi.pointer(Process)]),
@@ -132,6 +133,7 @@ listen((message) => {
           env,
           message.outPipe,
           message.errPipe,
+          message.background === true ? 1 : 0,
           info,
         )
       )

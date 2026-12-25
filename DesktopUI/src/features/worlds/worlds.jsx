@@ -378,6 +378,7 @@ export function WorldHome({
   const focused = worlds.find((w) => w.id === focusId && !w.deleted);
   const focusedSession = runtimeState.sessions?.find(s => s.running && s.worldId === focused?.id);
   const [launchPreviews, setLaunchPreviews] = useState({});
+  const { hostVerification } = runtimeState;
   const canPreview = w => !w.deleted && !w.copying && !w.error && w.profileId;
   const currentHosts = (runtimeState.sessions || []).filter(s => s.running && s.worldId).map(s => s.id).join(",");
   useEffect(() => {
@@ -393,20 +394,35 @@ export function WorldHome({
     }
     inspect().catch(e => { if (current) setError(e.message); });
     return () => { current = false; };
-  }, [scanId, focused?.id, trash, query, currentHosts, launchSettingsKey, profiles]);
+  }, [scanId, focused?.id, trash, query, currentHosts, launchSettingsKey, profiles, hostVerification?.digest]);
   const pending = id => runtimeState.pendingStarts?.find(s => s.worldId === id);
   const launchState = (world, active) => {
     const queued = pending(world.id);
-    if (queued) return queued.phase === "queued" ? "排队启动" : "正在准备启动";
-    if (active) return active.storageMode === "isolated" ? "独立主机运行中" : "兼容主机运行中";
+    if (queued?.phase === "queued") return "排队启动";
+    if (queued) return hostVerification?.message || "正在准备启动";
+    if (active) return active.storageMode === "isolated" ? "独立主机运行中"
+      : ["共享兼容主机运行中", active.isolationReason].filter(Boolean).join(" · ");
     const plan = launchPreviews[world.id];
     if (!plan) return "";
     if (plan.mode === "blocked") return plan.reason;
     const version = plan.engineVersion || "未登记构建";
     const source = plan.gameSource === "global" ? "默认游戏程序" : "启动配置";
-    const mode = plan.mode === "isolated" ? "将以独立主机启动" : plan.reason || "将以兼容主机启动";
+    const verification = plan.hostVerification;
+    let mode = plan.reason || "将以共享兼容模式启动";
+    if (plan.mode === "isolated")
+      mode = verification?.status === "passed" ? "将以独立主机启动（本机已验证）" : "将以独立主机启动";
+    else if (verification?.status === "pending") mode = "首次启动时自动验证独立主机";
+    else if (verification?.status === "running") mode = verification.message;
+    else if (verification?.status === "failed") mode = `共享兼容模式 · ${verification.message}`;
     return `${mode} · ${source} · ${version}`;
   };
+  const needsVerification = Object.values(launchPreviews).some(plan => plan.hostVerification?.status === "pending");
+  const verificationHint = hostVerification
+    ? `正在验证独立主机 · ${hostVerification.version} · ${hostVerification.message}`
+    : needsVerification
+      ? "待验证版本首次启动时会自动打开两个临时存档实测独立主机，完成后关闭。通过后按游戏程序指纹在本机缓存结果，失败时保留共享兼容模式。"
+      : focused && (focusedSession?.isolationReason || launchPreviews[focused.id]?.hostVerification?.status === "failed")
+        ? launchState(focused, focusedSession) : "";
   const joinDialog = joinTarget && (
     <LocalJoinDialog
       initialHostId={joinTarget.hostSessionId}
@@ -464,6 +480,7 @@ export function WorldHome({
     );
   return (
     <>
+    {verificationHint && <div className="world-hint break-all" role="status">{verificationHint}</div>}
     {workspace}
     {!focused && <FileDropZone
       className="world-library world-home"
@@ -566,6 +583,7 @@ export function WorldHome({
           const active = !!activeSession;
           const blocked = blockedReason(w);
           const launchLabel = launchState(w, activeSession);
+          const showReason = activeSession?.isolationReason || launchPreviews[w.id]?.hostVerification?.status === "failed";
           const origin = studioWorld(w, studio);
           const compact = view === "list";
           const mode = ["生存", "创造", "冒险"][w.options?.game_mode ?? w.gameMode];
@@ -626,7 +644,7 @@ export function WorldHome({
                     {compact && packCounts && <span title={"自动加载 " + packCounts}> · {packCounts}</span>}
                   </p>
                   {(launchLabel || canPreview(w)) && (
-                    <p className="muted world-plan" title={launchLabel}>{launchLabel}</p>
+                    <p className="muted world-plan" title={showReason ? undefined : launchLabel}>{launchLabel}</p>
                   )}
                   {!config && !w.deleted && (
                     <p className="muted">

@@ -1,11 +1,11 @@
 # 第三方来源与许可证
 
 - 界面骨架：DaGuoNeko/DaGuoNekoModToolkit，复制时提交 `1d6cd81962803e16a47d579109405338d69e2c86`。此处为用户要求建立的独立派生项目。
-- MCDK 二进制：GitHub-Zero123/MCDevTool 官方 v1.6.1，源代码提交 `cefdfb5ce220e0cc3e9df6d80b2ff87be8b98802`，未修改二进制。
-- 独立主机初始化复用该提交 `src/level.cpp` 的公开默认 level.dat 模板（BSD-3-Clause），用于新建世界，不包含用户存档。许可证见 `MCDevTool-LICENSE.txt`。
+- MCDK 二进制与相邻的 `runtime/mcdev-tracy-bridge.dll` 均来自 GitHub-Zero123/MCDevTool 官方 v1.6.5 的 Windows x64 ZIP，源代码提交 `b2c02a4c84eef3f5a077fa7e7246ec4fc0611efc`，未修改二进制。文件校验值见 [运行库说明](../DesktopUI/runtime/README.md)。
+- 独立主机初始化复用 v1.6.1 提交 `cefdfb5ce220e0cc3e9df6d80b2ff87be8b98802` `src/level.cpp` 的公开默认 level.dat 模板（BSD-3-Clause），用于新建世界，不包含用户存档。许可证见 `MCDevTool-LICENSE.txt`。
 - 独立主机启动桥为本项目自行实现，复用 MinHook 1.3.4；许可证与 OreUI 桥共用 `OreJoin-MinHook-LICENSE.txt`。只作用于本次创建的进程，不修改磁盘上的游戏或 MCDK 二进制。
-- 源码获取：https://github.com/GitHub-Zero123/MCDevTool/tree/v1.6.1
-- 源码压缩包：https://github.com/GitHub-Zero123/MCDevTool/archive/refs/tags/v1.6.1.zip
+- 源码获取：https://github.com/GitHub-Zero123/MCDevTool/tree/v1.6.5
+- 源码压缩包：https://github.com/GitHub-Zero123/MCDevTool/archive/refs/tags/v1.6.5.zip
 - 启动与配置流程研究参考 Dofes/mcdev-tools，提交 `a31d4a4514593c78745dded5cad19eab0d87fb4b`。未整体移植其 VS Code 调试器。
 - MCDK 及已知依赖的许可证随本目录分发。NBT、BinaryStream 的 MPL-2.0 源码可在上述 MCDK 源码仓库对应 `libs/nbt` 及 `libs/nbt/libs/binarystream` 目录取得。本项目未修改这些库。
 - React、React DOM、jsonc-parser：对应版权及许可证文件附于本目录。

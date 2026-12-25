@@ -20,6 +20,7 @@ import { debugTargetFor, launchTargetFor } from "../../shared/runtime-state.cjs"
 import { receiveRuntime, useRuntimeState } from "./runtime-view.jsx";
 import { LogsPage } from "../features/logs/logs.jsx";
 import { ConfigExtras, GameDiscovery } from "../features/settings/config-extras.jsx";
+import { McdkPluginsSettings } from "../features/settings/mcdk-plugins.jsx";
 import { DebugPage } from "../features/debug/debugger.jsx";
 import { DebugSessionProvider, useDebugSession } from "../features/debug/debug-session.jsx";
 import { UiInspectorPage } from "../features/debug/debug-ui.jsx";
@@ -495,8 +496,10 @@ function App() {
   const workspace = workspaceFor(page);
   const runningSessions = runtimeState.sessions?.filter((item) => item.running).length || 0;
   const pendingStarts = runtimeState.pendingStarts?.length || 0;
-  const activityPending = pendingStarts || runtimeState.starting || runtimeState.stopping;
-  const activityLabel = pendingStarts > 1 ? `启动中 · ${pendingStarts - 1} 个排队` : pendingStarts || runtimeState.starting ? "正在启动…"
+  const { hostVerification } = runtimeState;
+  const activityPending = hostVerification || pendingStarts || runtimeState.starting || runtimeState.stopping;
+  const activityLabel = hostVerification ? "正在验证独立主机…"
+    : pendingStarts > 1 ? `启动中 · ${pendingStarts - 1} 个排队` : pendingStarts || runtimeState.starting ? "正在启动…"
     : runtimeState.stopping ? "正在停止…"
       : runningSessions ? `${runningSessions} 个会话运行中` : "就绪";
   return (
@@ -778,6 +781,7 @@ function App() {
                     report={report}
                     independentWorlds={settings.IndependentWorlds !== false}
                     customLauncher={!!settings.LauncherPath}
+                    savingIsolation={savingIsolation}
                   />
                   {settings.GamePath && (
                     <Button
@@ -794,7 +798,7 @@ function App() {
                 </Section>
                 <Section
                   title="存档主机"
-                  description="独立主机可同时运行不同存档。要求内置 MCDK 和上方能力表中已验证的游戏构建。"
+                  description="独立主机可同时运行不同存档。使用内置 MCDK 时，支持已登记独立主机能力或在本机实测通过的游戏构建。"
                 >
                   <label className="check-row">
                     <input
@@ -827,7 +831,7 @@ function App() {
                   </p>
                 </Section>
                 <Section title="启动器">
-                  <p className="muted">{settings.LauncherPath ? "当前使用自定义启动器，存档将使用兼容单主机模式。" : "当前使用内置 MCDK v1.6.1，可运行已验证构建的独立主机。"}</p>
+                  <p className="muted">{settings.LauncherPath ? "当前使用自定义启动器，存档将使用兼容单主机模式。" : "当前使用内置 MCDK v1.6.5，存档隔离由工具箱管理。"}</p>
                   <PathField
                     label="自定义 mcdk.exe（可选）"
                     kind="executable"
@@ -840,6 +844,23 @@ function App() {
                     </Button>
                   )}
                 </Section>
+                {!settings.LauncherPath && <>
+                  <Section title="MCDK 后台与调试" description="两项默认开启，可分别关闭。更改只对之后启动的游戏生效。">
+                    <label className="check-row">
+                      <input type="checkbox" checked={!!settings.McdkBackground}
+                        onChange={event => saveSettings({ McdkBackground:event.target.checked }).catch(report)} />
+                      后台启动游戏
+                    </label>
+                    <p className="muted">游戏启动时尽量保持当前窗口焦点。后台会话仅允许向目标窗口投递输入，你仍可主动切换到游戏。</p>
+                    <label className="check-row">
+                      <input type="checkbox" checked={!!settings.McdkToolsEnabled}
+                        onChange={event => saveSettings({ McdkToolsEnabled:event.target.checked }).catch(report)} />
+                      启用 MCDK 会话工具
+                    </label>
+                    <p className="muted">为普通存档和配置客户端开启本机回环 MCP 端口。在“运行与调试 → 代码与函数”中可发送后台输入、调整视角、精确重载脚本及调用插件工具。本机其他进程也可访问该端口，请在可信环境使用。关闭后，AI 调试启动、快速测试或单独启用了 MCP 的配置仍会开启会话工具。</p>
+                  </Section>
+                  <McdkPluginsSettings report={report} />
+                </>}
                 </SettingsGroup>
                 <SettingsGroup id="window">
                 <WindowSizeSettings
@@ -975,10 +996,10 @@ function App() {
             )}
           </div>
         </main>
-        {busy && (
+        {(hostVerification || busy) && (
           <div className="progress-bar" role="status">
             <span className="spinner" />
-            {busy}
+            {hostVerification ? <span className="notice-text">{hostVerification.version} · {hostVerification.message}</span> : busy}
           </div>
         )}
       </div>

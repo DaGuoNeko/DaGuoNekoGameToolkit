@@ -1,12 +1,17 @@
 const Ajv = require("ajv");
 const { settingsSchema, projectSchema } = require("./automation-config.cjs");
+const { backgroundInputOps } = require("./mcdk-operations.cjs");
 const text = (maxLength = 128) => ({ type: "string", minLength: 1, maxLength });
 const dimensionId = { type: "integer", minimum: 0, maximum: 2147483647 };
 const target = {
   sessionId: text(),
   generation: { type: "integer", minimum: 0 },
 };
-const launch = { instanceId: text(), requestId: text(), playerName: text(64) };
+const background = {
+  type: "boolean",
+  description: "仅本次启动覆盖工具箱的后台启动设置。true 使用内置 MCDK 后台模式，不激活游戏窗口，mc_input 只允许 post。省略时沿用全局设置。",
+};
+const launch = { instanceId: text(), requestId: text(), playerName: text(64), background };
 const operation = {
   instanceId: text(),
   requestId: text(),
@@ -104,7 +109,7 @@ const tools = [
   tool("open_toolbox", "显示并还原唯一的前台工具箱。没有实例时打开已登记的工具箱；不会启动游戏。"),
   tool(
     "list_clients",
-    "列出本工具箱拥有的所有客户端及能力。后续操作必须指定 sessionId；generation 变化后先重新确认目标。",
+    "列出本工具箱拥有的客户端、内置 mcdkVersion、后台模式 background 和配置的插件数 pluginCount。后续操作必须指定 sessionId；generation 变化后先重新确认目标。",
     {},
     [],
     true,
@@ -123,7 +128,7 @@ const tools = [
   tool("compare_world_data", "按稳定身份比较两份已有只读扫描快照；partial 表示扫描不完整，不能断言对象已删除。", { left: text(80), right: text(80) }, ["left", "right"], true),
   tool(
     "launch_client",
-    "启动到主菜单，之后手动联机。本地自动多人测试优先使用 launch_joined_client；仅当需要停留菜单/手动加入时使用本工具。mode=blank 无模组；debug 仅调试模组；profile 使用 profileId 配置。调试能力需进入世界后就绪。先取 instanceId；同一次启动重试必须复用 requestId，不能因超时换新 ID。",
+    "启动到主菜单，之后手动联机。本地自动多人测试优先使用 launch_joined_client；仅当需要停留菜单/手动加入时使用本工具。mode=blank 无模组；debug 仅调试模组；profile 使用 profileId 配置。调试能力需进入世界后就绪。先取 instanceId；返回 pending:true 时用相同参数和 requestId 重查，不能因超时换新 ID。",
     {
       ...launch,
       mode: { enum: ["blank", "debug", "profile"] },
@@ -139,8 +144,8 @@ const tools = [
   ),
   tool(
     "launch_world",
-    "用存档已绑定配置启动主机，本次运行开启调试模组与 MCP，不改配置模板。启动不检查资源内容，如需诊断请单独调用 validate_world_assets。内置 MCDK 配合具备 isolatedHost 能力的构建支持多个不同存档同时运行；同一存档禁止重复启动。先检查 toolbox_status.capabilities.isolatedWorldHosts 与 gameVersions，再按返回的 sessionId/generation 分别控制；list_clients.storageMode 是本次实际隔离模式。sharedSources 提示共用源码；若需要独立修改源码，请使用不同目录或工作副本。重复启动请求复用 requestId。",
-    { instanceId: text(), requestId: text(), worldId: text() },
+    "用存档已绑定配置启动主机，本次运行开启调试模组与 MCP，不改配置模板。启动不检查资源内容，如需诊断请单独调用 validate_world_assets。内置 MCDK 配合具备 isolatedHost 能力的构建支持多个不同存档同时运行；同一存档禁止重复启动。未登记开发版首次启动会用两个临时存档验证，进度见 toolbox_status.hostVerification。返回 pending:true 时继续用相同参数和 requestId 重查，直到收到 client 或错误。按返回的 sessionId/generation 分别控制；list_clients.storageMode 是本次实际隔离模式。sharedSources 提示共用源码；若需要独立修改源码，请使用不同目录或工作副本。",
+    { instanceId: text(), requestId: text(), worldId: text(), background },
     ["instanceId", "requestId", "worldId"],
   ),
   tool(
@@ -163,10 +168,10 @@ const tools = [
   ),
   tool(
     "reload_client",
-    "热更新脚本或重载指定客户端世界/资源。world/addons 需要 confirmed=true；返回接收不代表已重新进入世界。使用本次启动来源，已保存的模组路径/启用列表变化时会拒绝并说明当前与最新来源；请保存游戏后在工具箱按最新配置重启。不会重开 EXE，超时禁止重试。",
+    "scripts 用工具箱原有热更新，适用于地图自带包。mcdk_scripts 通过内置 MCDK 1.6.5 和会话 MCP 重载已跟踪、已导入且修改过的 Python 模块，返回模块名和失败堆栈。自动热更新后再次重载可能重复执行。world/addons 需要 confirmed=true；接收不代表重新进世界。启动来源变化时拒绝。超时禁止自动重试。",
     {
       ...target,
-      action: { enum: ["scripts", "world", "addons"] },
+      action: { enum: ["scripts", "mcdk_scripts", "world", "addons"] },
       confirmed: { type: "boolean" },
     },
     ["sessionId", "generation", "action"],
@@ -184,15 +189,25 @@ const tools = [
     ["sessionId"],
   ),
   tool(
+    "client_input",
+    "定向调用内置 MCDK 1.6.5 的 mc_input，始终后台投递，不抢焦点、不移动真实鼠标、不还原最小化窗口。先 /help 或 /state。/key 的 args 如 {keys:'w',hold_ms:500}，/click 如 {at:[0.5,0.5]}，/turn 如 {yaw:90,pitch:-20,absolute:false}，整数度，正数向右/下。/run 用 steps 数组，如 [{do:'key',keys:'esc'},{do:'wait',ms:200}]。可附 dry_run 或 capture:'end'。跨调用按住后用 /release-all 释放。投递成功仍需截图或日志确认，超时禁止自动重放。",
+    {
+      ...target,
+      op: { enum: backgroundInputOps },
+      args: { type: "object" },
+    },
+    ["sessionId", "generation", "op"],
+  ),
+  tool(
     "list_client_mcdk_tools",
-    "读取该客户端的 MCDK 原生工具及参数（截图、输入、UI、性能等取决于安装版本）。验证端口属于该会话，绝不回退主游戏。",
+    "读取该客户端实际发布的 MCDK 工具及参数。内置 1.6.5 以 source=builtin/plugin 标记原生工具和插件工具。验证端口属于该会话，绝不回退主游戏。",
     target,
     ["sessionId", "generation"],
     true,
   ),
   tool(
     "call_client_mcdk_tool",
-    "按该客户端实际工具 schema 调用 MCDK，保留图片结果。先 list_client_mcdk_tools；服务端操作仍作用于房主。超时结果未知，禁止自动重放。",
+    "先 list_client_mcdk_tools，按该客户端实际 schema 调用原生或插件工具，保留结构化结果与图片。重载用 reload_client。mc_input 默认后台 post，推荐使用 client_input；仅非后台客户端可显式指定 sendinput 使用桌面键鼠。服务端操作仍作用于房主。超时结果未知，禁止自动重放。",
     {
       ...target,
       name: text(),

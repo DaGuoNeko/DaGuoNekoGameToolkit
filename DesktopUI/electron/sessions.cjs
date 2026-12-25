@@ -15,6 +15,7 @@ const { applyWindowSize } = require("./window-size.cjs");
 const { quickTestMods } = require("./domains/reload/quick-test.cjs");
 const { sourceSelection } = require("./domains/reload/reload-sources.cjs");
 const { inspectEngine } = require("./domains/client/engine-profiles.cjs");
+const { MCDK_VERSION, MCDK_TRACY_HASH } = require("./mcdk-runtime.cjs");
 const { assertLaunchVersion } = require("./domains/worlds/world-version-policy.cjs");
 class Sessions extends EventEmitter {
   constructor(
@@ -27,6 +28,7 @@ class Sessions extends EventEmitter {
       modLibrary,
       gameOptions,
       isolation,
+      mcdkPlugins,
       menuName,
       detectPids,
       discover = discoverGames,
@@ -45,6 +47,7 @@ class Sessions extends EventEmitter {
       modLibrary,
       gameOptions,
       isolation,
+      mcdkPlugins,
       menuName,
       detectPids,
       discover,
@@ -210,6 +213,7 @@ class Sessions extends EventEmitter {
       revision: this.revision,
       starting: this.starting,
       stopping: this.stopping,
+      hostVerification: this.isolation?.verification?.current || null,
       pendingStarts: this.pendingStarts.map((entry) => ({ ...entry })),
     };
   }
@@ -292,9 +296,10 @@ class Sessions extends EventEmitter {
       return Promise.reject(Error("玩家名应为 1–32 个字符，不能包含控制字符"));
     return this.start(null, null, { userName: userName.trim() });
   }
-  enqueueStart(worldId, task, profileId = null) {
+  enqueueStart(worldId, task, profileId = null, verifyHost = false) {
     if (this.closed) return Promise.reject(Error("工具箱正在关闭，不能启动游戏"));
     const entry = { worldId, phase: "queued", ...(profileId ? { profileId } : {}) };
+    if (verifyHost) entry.verifyHost = true;
     this.pendingStarts.push(entry);
     this.publish();
     const operation = this.startQueue.then(async () => {
@@ -373,11 +378,40 @@ class Sessions extends EventEmitter {
     const assessment = this.isolation?.assess
       ? await this.isolation.assess(config, launcher, this.store.value.settings.IndependentWorlds !== false)
       : { reason: this.isolation ? null : "当前启动环境未提供独立主机隔离" };
-    if (assessment.reason && running.length)
+    if (assessment.reason && running.length && assessment.hostVerification?.status !== "pending")
       throw Error("无法同时启动此主存档：" + assessment.reason + "。当前运行：" +
         running.map((s) => s.worldName || s.worldId).join("、"));
     await this.isolation?.validateLauncher?.(launcher);
     return assessment;
+  }
+  async checkMcdkTools() {
+    const file = path.join(path.dirname(this.runtime), "mcdev-tracy-bridge.dll");
+    if (await this.isolation.digest(file) !== MCDK_TRACY_HASH)
+      throw Error("内置 MCDK 性能组件校验失败，请完整解压新版工具箱");
+  }
+  verifyHost(file) {
+    return this.enqueueStart(null, async () => {
+      const settings = this.store.value.settings;
+      if (!file || file !== settings.GamePath)
+        throw Error("请先保存要验证的默认游戏程序");
+      if (this.hasRunning || this.stopping || this.restartReservation)
+        throw Error("请在游戏全部退出后再单独验证");
+      this.starting = true;
+      this.publish();
+      try {
+        const launcher = settings.LauncherPath || this.runtime;
+        const assessment = await this.assessWorld({game_executable_path:file}, launcher, []);
+        if (!assessment.hostVerification) throw Error(assessment.reason || "此版本不需要本机验证");
+        const engine = await this.engineInfo(file);
+        if (assessment.gameHash !== engine.digest) throw Error("游戏程序已变化，请重新选择");
+        const result = await this.isolation.verification.verify(engine, () => this.publish());
+        if (!result.profile.isolatedHost) throw Error(result.profile.hostVerification.message);
+        return result;
+      } finally {
+        this.starting = false;
+        this.publish();
+      }
+    }, null, true);
   }
   async previewWorld(worldId, replacement = null) {
     await this.store.queue;
@@ -398,8 +432,20 @@ class Sessions extends EventEmitter {
     const engine = await this.engineInfo(config.game_executable_path);
     const launcher = this.store.value.settings.LauncherPath || this.runtime;
     const assessment = await this.assessWorld(await this.configureWorld(world, config, profile), launcher, running);
+    if (replacement && assessment.hostVerification?.status === "passed")
+      await this.isolation.verification.checkRuntime();
+    if (replacement && this.mcdkPlugins && !this.store.value.settings.LauncherPath) {
+      await this.mcdkPlugins.declarations();
+      if (config.mcp_server_config?.enabled || this.store.value.settings.McdkToolsEnabled ||
+          this.worker(replacement.sessionId).launchSource?.debug)
+        await this.checkMcdkTools();
+    }
+    if (replacement && running.length && assessment.hostVerification?.status === "pending")
+      throw Error("新版游戏尚未完成独立主机验证，已保留原会话。请先完成验证再与其他存档同时运行");
     if (info.present) await assertLaunchVersion(info.path, engine.version);
-    return { worldId, gameSource, engineVersion: engine.version, engineCapabilities:engine.capabilities, mode: assessment.reason ? "shared" : "isolated", reason: assessment.reason };
+    return { worldId, gameSource, engineVersion: engine.version, engineCapabilities:engine.capabilities,
+      hostVerification: assessment.hostVerification || null,
+      mode: assessment.reason ? "shared" : "isolated", reason: assessment.reason };
   }
   async inspectWorldAssets(worldId) {
     await this.store.queue;
@@ -431,6 +477,12 @@ class Sessions extends EventEmitter {
     try {
       await this.store.queue;
       await this.profiles?.queue.catch(() => {});
+      const settings = this.store.value.settings;
+      const builtIn = !!this.mcdkPlugins && !settings.LauncherPath;
+      if (automation?.background === true && !builtIn)
+        throw Error("后台启动需要使用工具箱内置 MCDK");
+      const background = builtIn && (automation?.background ?? settings.McdkBackground) === true;
+      if (builtIn) await this.isolation.validateLauncher(this.runtime);
       const runId = crypto.randomUUID(),
         runDir = path.join(
           automation?.externalDataRoot || path.join(path.dirname(this.store.file), "runs"),
@@ -521,7 +573,7 @@ class Sessions extends EventEmitter {
       }
       let launchActions = [];
       let isolationAssessment;
-      const engine = await this.engineInfo(config.game_executable_path);
+      let engine = await this.engineInfo(config.game_executable_path);
       const checkWorldVersion = async () => {
         if (!worldId) return;
         const info = await worlds.inspect(worlds.find(await worlds.read(), null, worldId));
@@ -546,6 +598,18 @@ class Sessions extends EventEmitter {
         const launcher = this.store.value.settings.LauncherPath || this.runtime;
         isolationAssessment = await this.assessWorld(config, launcher, this.runningWorlds());
         await checkWorldVersion();
+        if (isolationAssessment.hostVerification?.status === "pending") {
+          if (engine.digest !== isolationAssessment.gameHash)
+            throw Error("游戏程序已变化，请重新启动");
+          phase = "isolation.verify"; phaseStarted = Date.now();
+          const originalGame = this.store.value.settings.GamePath;
+          engine = await this.isolation.verification.verify(engine, () => this.publish());
+          if (this.closed || launcher !== (this.store.value.settings.LauncherPath || this.runtime) ||
+              this.store.value.settings.IndependentWorlds === false ||
+              (resolved.gameSource === "global" && this.store.value.settings.GamePath !== originalGame))
+            throw Error("验证期间启动设置已变化或工具箱正在关闭，本次未启动存档");
+          isolationAssessment = await this.assessWorld(config, launcher, this.runningWorlds());
+        }
         phase = "isolation.prepare"; phaseStarted = Date.now();
         isolated = await this.isolation?.prepare(
           worldId,
@@ -593,13 +657,18 @@ class Sessions extends EventEmitter {
       // Profile launches always provide the toolbox's in-world capabilities,
       // including legacy profiles that explicitly disabled the helper pack.
       if (!blank) config.include_debug_mod = true;
-      if (automation?.debug) {
+      if (automation?.debug || (builtIn && !blank && settings.McdkToolsEnabled)) {
         config.include_debug_mod = true;
         config.mcp_server_config = {
           ...config.mcp_server_config,
           enabled: true,
         };
       }
+      // 旧工程和房间快照中的未知字段不能变成原生代码执行授权。
+      // 保留原文件，只在本次启动副本中移除声明。可信插件在创建进程前单独注入。
+      delete config.plugins;
+      // 包目录由工具箱映射。禁止新版 MCDK 在原存档下另建或清理世界级链接。
+      if (builtIn || this.isolation?.probeEngine) config.pack_link_mode = "global";
       config = validateConfig(config);
       if (config.mcp_server_config?.enabled)
         config.mcp_server_config = await allocateMcp(
@@ -622,10 +691,9 @@ class Sessions extends EventEmitter {
           ...config.debug_options,
           ...(this.store.value.settings.ReloadKeys || reloadDefaults),
         };
-      await atomicWrite(
-        path.join(runDir, ".mcdev.json"),
-        JSON.stringify(config, null, 2),
-      );
+      const runConfigPath = path.join(runDir, ".mcdev.json");
+      const runConfigText = JSON.stringify(config, null, 2);
+      await atomicWrite(runConfigPath, runConfigText);
       const actualStore = this.store;
       const launchStore = {
         file: this.store.file,
@@ -663,7 +731,7 @@ class Sessions extends EventEmitter {
       };
       const bridge = this.bridge
         ? {
-            prepareLaunch: (id) => this.bridge.prepareLaunch(id, runDir),
+            prepareLaunch: (id, worldGuard) => this.bridge.prepareLaunch(id, runDir, worldGuard),
             releaseLaunch: (id) => this.bridge.releaseLaunch(id),
             stopForLaunch: (id) => this.bridge.stopForLaunch(id),
           }
@@ -709,6 +777,9 @@ class Sessions extends EventEmitter {
       );
       const worker = new Launcher(launchStore, this.runtime, {
         ...this.launcherOptions,
+        background: background || this.isolation?.probeEngine != null,
+        pluginDeclarations: builtIn && (!blank || automation?.debug) && !automation?.localJoin && !automation?.roomGuest
+          ? () => this.mcdkPlugins.declarations() : null,
         onError: this.onError,
         ...(isolated
           ? { spawn: isolated.spawn, kill: () => isolated.stop() }
@@ -718,6 +789,12 @@ class Sessions extends EventEmitter {
         historyDirectory: automation?.externalDataRoot && path.join(automation.externalDataRoot, "logs"),
         detectRunning,
         beforeSpawn: async () => {
+          if (settings.LauncherPath !== this.store.value.settings.LauncherPath)
+            throw Error("启动器设置已变化，请重新启动");
+          if (builtIn) {
+            await this.isolation.validateLauncher(this.runtime);
+            if (config.mcp_server_config?.enabled) await this.checkMcdkTools();
+          }
           await checkWorldVersion();
           const windowSettings =
             this.store.value.settings.GameWindowSize || { fullscreen: false };
@@ -738,6 +815,8 @@ class Sessions extends EventEmitter {
             (await this.engineInfo(config.game_executable_path)).digest !== engine.digest
           )
             throw Error("游戏程序在启动准备期间已变化，未启动本次会话");
+          if (await fs.readFile(runConfigPath, "utf8") !== runConfigText)
+            throw Error("运行配置在启动准备期间被修改，本次未启动");
           return applied;
         },
       });
@@ -763,6 +842,8 @@ class Sessions extends EventEmitter {
         engineDigest: engine.digest,
         engineVersion: engine.version,
         engineProfile: engine.profile,
+        mcdkVersion: builtIn ? MCDK_VERSION : null,
+        mcdkEnabled: !!config.mcp_server_config?.enabled,
         blank: !!blank && !automation?.localJoin,
         quickTest: !!quickTest,
         runDirectory: runDir,
@@ -858,8 +939,12 @@ class Sessions extends EventEmitter {
     this.publish();
     return this.state();
   }
-  async shutdown() {
+  beginShutdown() {
     this.closed = true;
+    this.isolation?.verification?.cancel();
+  }
+  async shutdown() {
+    this.beginShutdown();
     await this.historyQueue;
     if (this.starting)
       await new Promise((resolve) => {

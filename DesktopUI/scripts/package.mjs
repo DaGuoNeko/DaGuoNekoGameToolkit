@@ -18,6 +18,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
 import { extractFile, listPackage } from "@electron/asar";
+import mcdkRuntime from "../electron/mcdk-runtime.cjs";
 const exec = promisify(execFile);
 const root = path.resolve("release");
 await mkdir(root, { recursive: true });
@@ -70,6 +71,7 @@ const applicationFiles = new Set([
 ]);
 const runtimeFiles = new Set([
   "mcdk.exe",
+  "mcdev-tracy-bridge.dll",
   "README.md",
   "update-config.json",
   "automation/ore-window.ps1",
@@ -96,6 +98,10 @@ const runtimeFiles = new Set([
   "network/manifest.json",
   "network/launch.ps1",
 ]);
+for (const [file, expected] of [["mcdk.exe", mcdkRuntime.MCDK_HASH], ["mcdev-tracy-bridge.dll", mcdkRuntime.MCDK_TRACY_HASH]]) {
+  const hash = createHash("sha256").update(await readFile(path.join("runtime", file))).digest("hex");
+  if (hash !== expected) throw Error("内置 MCDK 发布文件校验失败：" + file);
+}
 async function filesIn(directory, prefix = "") {
   const result = [];
   for (const entry of await readdir(directory, { withFileTypes: true })) {

@@ -4,6 +4,7 @@ const crypto = require("node:crypto");
 const { EventEmitter } = require("node:events");
 
 const tracked = new Set([
+  "games.verifyHost",
   "settings.update", "project.save", "projects.add", "projects.remove", "projects.relocate", "project.backup", "profiles.create", "profiles.rename", "profiles.remove",
   "ui-editor.save", "ui-editor.save-as", "game-options.save",
   "mods.save", "mods.remove", "mods.import-profiles", "mods.add-directories",
@@ -18,6 +19,7 @@ const tracked = new Set([
 
 function label(method) {
   return {
+    "games.verifyHost": "验证独立主机",
     "worlds.import": "导入存档", "worlds.recycle": "移入回收站", "worlds.restore": "恢复存档",
     "worlds.purge": "永久删除存档", "worlds.create": "创建存档", "worlds.update": "保存存档设置",
     "launch.start": "启动游戏", "launch.stop": "停止游戏", "map-preview.render": "生成地图预览",

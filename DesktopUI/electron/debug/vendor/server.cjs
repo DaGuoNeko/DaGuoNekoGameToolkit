@@ -125,7 +125,7 @@ class HostBridgeServer {
       this.startPromise = void 0;
     }
   }
-  registerLaunch(workspacePath) {
+  registerLaunch(workspacePath, worldGuard) {
     if (!this.isListening || this.serverPort === void 0) {
       throw new Error("Host Bridge listener is not running");
     }
@@ -133,6 +133,7 @@ class HostBridgeServer {
       id: crypto.randomUUID(),
       token: crypto.randomBytes(32).toString("hex"),
       workspacePath,
+      worldGuard,
       createdAt: Date.now(),
       lastSeenAt: Date.now()
     };
@@ -391,6 +392,13 @@ class HostBridgeServer {
     }
     if (registration.sessionId && registration.sessionId !== initialize.sessionId) {
       this.rejectHandshake(connection, id, -32001, "Host Bridge authentication failed", "AUTH_FAILED");
+      return;
+    }
+    // 插件可以改写上游存档配置。目标不符的连接不可发布给自动动作或调试工具。
+    const guard = registration.worldGuard;
+    if (guard && initialize.worldFolderName?.replaceAll("\\", "/").toLowerCase() !== guard.folder.toLowerCase()) {
+      this.rejectHandshake(connection, id, -32001, "Unexpected world folder", "WORLD_MISMATCH");
+      guard.reject(registration.id, initialize.mcdkPid);
       return;
     }
     const existing = this.sessions.get(initialize.sessionId);

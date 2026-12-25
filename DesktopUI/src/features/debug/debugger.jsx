@@ -12,22 +12,27 @@ import {
 } from "../../app/ui.jsx";
 import { useDebugSession, DebugSessionBar } from "./debug-session.jsx";
 import { ProfilerPanel } from "./debug-profiler.jsx";
+import { McdkPanel, useMcdkTarget } from "./mcdk-panel.jsx";
 import "./debugger.css";
 import { useWorkspaceState } from "../../app/workspaces.jsx";
 import { TracyPage } from "../performance/tracy-profiler.jsx";
 export const debugApi = (method, args = {}) =>
   window.toolkit.call(method, args);
-const tabs = [
-  ["code", "代码执行"],
-  ["functions", "调试函数"],
-  ["python", "Python 性能"],
-  ["memory", "Python 内存"],
-  ["native", "Native 性能"],
+const debugTabs = [
+  ["code", "代码执行", "terminal"],
+  ["functions", "调试函数", "tools"],
+  ["mcdk", "MCDK 操作", "gamepad"],
+];
+const performanceTabs = [
+  ["python", "Python 性能", "activity"],
+  ["memory", "Python 内存", "activity"],
+  ["native", "Native 性能", "activity"],
+  ["tracy", "Tracy", "activity"],
 ];
 export function DebugPage({ projectId, draft, setDraft, performance = false }) {
   const { snapshot, session, ready, context } = useDebugSession();
   const [tab, setTab] = useWorkspaceState(performance ? "performance-tab" : "debug-tab", performance ? "python" : "code");
-  const visibleTabs = performance ? [...tabs.slice(2), ["tracy", "Tracy"]] : tabs.slice(0, 2);
+  const visibleTabs = performance ? performanceTabs : debugTabs;
   return (
     <div className="debug-page">
       {performance ? (
@@ -45,14 +50,14 @@ export function DebugPage({ projectId, draft, setDraft, performance = false }) {
         <>
           <Intro
             title="游戏调试"
-            subtitle="在当前会话执行代码、调用调试函数。"
+            subtitle="在当前会话执行代码、调用调试函数或使用 MCDK 操作游戏。"
           />
           <DebugSessionBar />
           <ReloadActions context={context} ready={ready} />
         </>
       )}
       <div className="debug-tabs" role="tablist" aria-label="调试工具">
-        {visibleTabs.map(([id, label]) => (
+        {visibleTabs.map(([id, label, icon]) => (
           <button
             role="tab"
             aria-selected={tab === id}
@@ -61,7 +66,7 @@ export function DebugPage({ projectId, draft, setDraft, performance = false }) {
               setTab(id);
             }}
           >
-            <Icon name={id === "code" ? "terminal" : id === "functions" ? "tools" : "activity"} size={16} />{label}
+            <Icon name={icon} size={16} />{label}
           </button>
         ))}
       </div>
@@ -84,6 +89,9 @@ export function DebugPage({ projectId, draft, setDraft, performance = false }) {
             projectId={session?.projectId || projectId}
           />
         )}
+        {tab === "mcdk" && (
+          <McdkPanel context={context} ready={ready} debugApi={debugApi} />
+        )}
         {["python", "memory", "native"].includes(tab) && (
           <ProfilerPanel
             key={tab}
@@ -98,16 +106,22 @@ export function DebugPage({ projectId, draft, setDraft, performance = false }) {
   );
 }
 
-export function ReloadActions({ context, ready, compact = false }) {
-  const [pending, setPending] = useState(false),
+export function ReloadActions(props) {
+  // 精确重载可能需要数十秒，切换目标时一并隔离等待状态、确认框和回执。
+  return <ReloadControls key={JSON.stringify(props.context)} {...props} />;
+}
+
+function ReloadControls({ context, ready, compact = false }) {
+  const { enabled: mcdkEnabled } = useMcdkTarget(context);
+  const [pendingAction, setPendingAction] = useState(""),
     [confirm, setConfirm] = useState(null),
     [sources, setSources] = useState(null),
     [saved, setSaved] = useState(false),
+    [report, setReport] = useState(null),
     [message, setMessage] = useState(""),
     [error, setError] = useState("");
-  const contextKey = JSON.stringify(context),
-    live = useRef(contextKey);
-  live.current = contextKey;
+  const [sourceRefresh, setSourceRefresh] = useState(0);
+  const pending = !!pendingAction;
   useEffect(() => {
     let active = true,
       timer;
@@ -127,10 +141,10 @@ export function ReloadActions({ context, ready, compact = false }) {
       active = false;
       clearTimeout(timer);
     };
-  }, [contextKey, ready]);
+  }, [ready, sourceRefresh]);
   async function run(action, target = context, token = confirm?.token) {
-    const key = JSON.stringify(target);
-    setPending(true);
+    setPendingAction(action);
+    setReport(null);
     setMessage("");
     setError("");
     try {
@@ -144,48 +158,45 @@ export function ReloadActions({ context, ready, compact = false }) {
           : await debugApi("debug.reload", {
               ...target,
               action,
-              confirmed: action !== "scripts",
+              confirmed: action === "world" || action === "addons",
             });
-      if (live.current === key)
-        setMessage(
-          action === "restart"
-            ? "已按最新配置重新启动目标存档，请等待游戏就绪。"
-            : action === "scripts"
-              ? result.updated
-                ? `已增量更新 ${result.updated} 个脚本模块。`
-                : "没有检测到已加载脚本的改动。"
-              : "重载请求已接收，请等待游戏重新就绪。",
-        );
-    } catch (e) {
-      if (live.current === key) {
-        setError(e.message + "；超时或断开时请先检查游戏状态，不要连续重试。");
-        debugApi("debug.sources", target)
-          .then((v) => {
-            if (live.current === key) setSources(v);
-          })
-          .catch(() => {});
+      if (action === "mcdk_scripts") {
+        setReport(result);
+        return;
       }
+      setMessage(
+        action === "restart"
+          ? "已按最新配置重新启动目标存档，请等待游戏就绪。"
+          : action === "scripts"
+            ? result.updated
+              ? `已增量更新 ${result.updated} 个脚本模块。`
+              : "没有检测到已加载脚本的改动。"
+            : "重载请求已接收，请等待游戏重新就绪。",
+      );
+    } catch (e) {
+      setError(e.message + "；超时或断开时请先检查游戏状态，不要连续重试。");
+      setSourceRefresh((revision) => revision + 1);
     } finally {
-      setPending(false);
+      setPendingAction("");
       setConfirm(null);
       setSaved(false);
     }
   }
-  useEffect(() => {
-    live.current = contextKey;
-    setMessage("");
-    setError("");
-    setConfirm(null);
-    return () => {
-      live.current = "";
-    };
-  }, [contextKey]);
   return (
     <>
       <div className="toolbar reload-toolbar">
         <Button disabled={!ready || pending} onClick={() => run("scripts")}>
           热更新脚本
         </Button>
+        {mcdkEnabled && (
+          <Button
+            disabled={!ready || pending}
+            title="检查 MCDK 跟踪的脚本，逐模块返回结果。自动热更新后再点可能重复执行。地图自带包请用“热更新脚本”。"
+            onClick={() => run("mcdk_scripts")}
+          >
+            {pendingAction === "mcdk_scripts" ? "等待模块回执…" : "MCDK 精确重载"}
+          </Button>
+        )}
         <Button
           disabled={!ready || pending}
           onClick={() => setConfirm({ action: "world", target: context })}
@@ -204,6 +215,16 @@ export function ReloadActions({ context, ready, compact = false }) {
           </span>
         )}
       </div>
+      {report && (
+        <details open className="mcdk-reload-report">
+          <summary className={report.isError ? "debug-error" : ""}>
+            <span role={report.isError ? "alert" : "status"}>
+              MCDK 脚本重载{report.isError ? "出现错误" : "完成"} · 逐模块回执
+            </span>
+          </summary>
+          <pre className="debug-json">{report.report}</pre>
+        </details>
+      )}
       {sources && (
         <div className="reload-sources">
           <p

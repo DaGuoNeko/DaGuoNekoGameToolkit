@@ -42,6 +42,26 @@ var import_server = require("../electron/debug/vendor/server.cjs");
   const invalidLength = Buffer.alloc(4);
   assert.throws(() => new import_protocol.HostBridgeFrameDecoder().push(invalidLength), /frame length/i);
 });
+(0, import_node_test.default)("启用原生插件的主机不得把被改写的存档发布给原会话", async t => {
+  const server = new import_server.HostBridgeServer({name:"world-guard", version:"1", instanceId:"test"});
+  t.after(()=>server.dispose());
+  const port=await server.start(0), rejected=[];
+  const launch=server.registerLaunch("D:/workspace",{
+    folder:"DaGuoNekoGameToolkit/w_a",reject:(registration,pid)=>rejected.push([registration,pid]),
+  });
+  const socket=net.createConnection({host:"127.0.0.1",port});
+  t.after(()=>socket.destroy());
+  const reader=new FrameReader(socket);
+  await (0,import_node_events.once)(socket,"connect");
+  const message=createInitializeRequest(launch.environment.MCDEV_HOST_TOKEN,
+    "11111111-1111-4111-8111-111111111111",101,201);
+  message.params.world.folderName="DaGuoNekoGameToolkit/w_b";
+  socket.write((0,import_protocol.encodeHostBridgeFrame)(message));
+  const response=await reader.next();
+  assert.match(response.error.message,/Unexpected world folder/);
+  assert.deepEqual(rejected,[[launch.registrationId,101]]);
+  assert.deepEqual(server.getSnapshot().sessions,[]);
+});
 (0, import_node_test.default)("server authenticates and manages concurrent MCDK sessions", async (t) => {
   const server = new import_server.HostBridgeServer({
     name: "mcdev-tools-test",

@@ -81,11 +81,12 @@ class DebugController extends EventEmitter {
       pickerOwners: Object.fromEntries(this.pickerOwners),
     };
   }
-  async prepareLaunch(id, root) {
+  async prepareLaunch(id, root, worldGuard) {
     if (this.disposed) throw Error("调试服务已关闭");
     await this.server.start(0);
     const registration = this.server.registerLaunch(
       root || this.store.project(id).root,
+      worldGuard,
     );
     this.registrations.set(registration.registrationId, id);
     this.launchRoots.set(
@@ -230,9 +231,9 @@ class DebugController extends EventEmitter {
       throw Error("本会话还有调试操作未完成，请稍后重启");
   }
   reload({ sessionId, generation, action, confirmed, embeddedOnly = false }) {
-    if (!["scripts", "world", "addons"].includes(action))
+    if (!["scripts", "mcdk_scripts", "world", "addons"].includes(action))
       return Promise.reject(Error("无效的重载动作"));
-    if (action !== "scripts" && confirmed !== true)
+    if (action !== "scripts" && action !== "mcdk_scripts" && confirmed !== true)
       return Promise.reject(Error("请先确认重载当前世界"));
     const previous = this.queues.get(sessionId) || Promise.resolve();
     const operation = previous
@@ -251,6 +252,10 @@ class DebugController extends EventEmitter {
           throw Error("请先结束本会话的性能采样，再进行热更新或重载");
         if (this.pickers.has(sessionId))
           throw Error("请先关闭 UI 控件拾取，再进行热更新或重载");
+        if (action === "mcdk_scripts") {
+          if (!this.mcdkReload) throw Error("当前启动器没有提供 MCDK 精确重载");
+          return this.mcdkReload({sessionId, generation});
+        }
         if (action === "scripts") {
           return this.scriptReloader.reload(
             session,

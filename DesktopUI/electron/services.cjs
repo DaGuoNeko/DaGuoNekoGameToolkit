@@ -15,6 +15,7 @@ const { windowSizeDefaults, validateWindowSize } = require("./window-size.cjs");
 const { validateLayout, validateLayouts, normalizeLayouts } = require("../shared/model-layout.cjs");
 const { defaultViews, validateViews, normalizeViews } = require("../shared/model-views.cjs");
 const { renameWithRetry } = require("./file-rename.cjs");
+const { backgroundArgs } = require("./mcdk-runtime.cjs");
 
 const defaults = {
   AppearanceMode: "System",
@@ -30,6 +31,8 @@ const defaults = {
   ReloadKeys: { ...reloadDefaults },
   AutomationEnabled: true,
   IndependentWorlds: true,
+  McdkBackground: true,
+  McdkToolsEnabled: true,
   GameWindowSize: { ...windowSizeDefaults },
   ModelStudioLayouts: {},
   ModelStudioViews: null,
@@ -688,6 +691,8 @@ class Launcher extends EventEmitter {
     this.bridge = options.bridge || null;
     this.worlds = options.worlds || null;
     this.beforeSpawn = options.beforeSpawn;
+    this.background = options.background === true;
+    this.pluginDeclarations = options.pluginDeclarations;
     this.onError = options.onError || (() => {});
     this.session = null;
     this.logs = [];
@@ -815,8 +820,21 @@ class Launcher extends EventEmitter {
           MCDEV_IS_SUBPROCESS_MODE: "1",
           MCDEV_AUTO_JOIN_GAME: "0",
         });
+      const plugins = this.pluginDeclarations ? await this.pluginDeclarations() : [];
+      const pluginCount = plugins.length;
+      if (pluginCount) env.MCDEV_PLUGINS = JSON.stringify(plugins);
       if (this.bridge) {
-        bridgeRegistration = await this.bridge.prepareLaunch(id);
+        bridgeRegistration = await this.bridge.prepareLaunch(id, pluginCount > 0 && selectedWorld ? {
+          folder: config.world_folder_name,
+          reject: (registrationId, pid) => {
+            if (!this.session?.running || this.session.bridgeRegistrationId !== registrationId ||
+                this.session.pid !== pid) return;
+            const message = "MCDK 报告的存档与启动目标不符，已拒绝调试连接并停止该会话。请检查原生插件。";
+            this.log("stderr", message);
+            this.onError({method:"launch.worldMismatch",message,sessionId:this.session.id});
+            this.shutdown().catch(error => this.onError({method:"launch.stop",message:error.message}));
+          },
+        } : undefined);
         Object.assign(env, bridgeRegistration.environment);
       }
       this.logs = [];
@@ -844,7 +862,7 @@ class Launcher extends EventEmitter {
               applied.backup,
           );
       }
-      const spawnedChild = this.spawn(runtime, [], {
+      const spawnedChild = this.spawn(runtime, this.background ? backgroundArgs : [], {
         cwd: snapshot.project.root,
         env,
         windowsHide: true,
@@ -859,6 +877,8 @@ class Launcher extends EventEmitter {
           : spawnedChild;
       const session = (this.session = {
         ...metadata,
+        background: this.background,
+        pluginCount,
         bridgeRegistrationId: bridgeRegistration?.registrationId,
         running: true,
         pid: child.pid,

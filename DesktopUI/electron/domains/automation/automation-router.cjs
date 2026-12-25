@@ -11,6 +11,7 @@ const {
   localMultiplayer,
 } = require("./automation-tools.cjs");
 const { withMcdk } = require("./mcp-endpoint.cjs");
+const { prepareInput, requireMcdk165, toolSource } = require("./mcdk-operations.cjs");
 const { dimensionProbeCode, buildHeightProbeCode } = require("../worlds/terrain-runtime.cjs");
 const { sharedSources } = require("../../../shared/source-sharing.cjs");
 const { isolatedGameVersions } = require("../../host-isolation-support.cjs");
@@ -20,6 +21,7 @@ const { readGeometry, readTexture } = require("../profiles/content-files.cjs");
 const { captureEffect } = require("./effect-preview.cjs");
 const { actionNames, dispatchAction } = require("./action-tools.cjs");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const launchOptions = ({ background }) => background === undefined ? {} : { background };
 const terrainTools = {
   terrain_prepare: "prepare",
   terrain_start_source: "startSource",
@@ -172,6 +174,7 @@ class AutomationRouter {
     this.launches = new Map();
     this.writes = new Map();
     this.busy = new Set();
+    this.desktopInputBusy = false;
     this.captures = new Map();
     this.assertions = new AssertionTracker();
     this.writeQueue = Promise.resolve();
@@ -195,6 +198,50 @@ class AutomationRouter {
       );
     if (!match) throw Error("此客户端尚未连接 Host Bridge");
     return this.debug.session(match.id, generation, ready);
+  }
+  async mcdk(worker, generation, action, ready = false) {
+    const { id, registrationId, mcdkPid, minecraftPid, stateSequence } =
+      this.bridge(worker, generation, ready);
+    const check = () => {
+      const current = this.bridge(worker, generation, ready);
+      if (!this.sessions.workers.includes(worker) || current.id !== id ||
+          current.registrationId !== registrationId || current.mcdkPid !== mcdkPid ||
+          current.minecraftPid !== minecraftPid || (action && current.stateSequence !== stateSequence))
+        throw Error("WORLD_CHANGED：MCDK 目标已变化，请重新确认客户端");
+    };
+    return this.proxy(worker, check, action);
+  }
+  // 仅由 DebugController.reload 在来源、采样与拾取检查通过后调用。
+  async reloadScripts({ sessionId, generation }) {
+    const bridge = this.debug.session(sessionId, generation, true);
+    const worker = this.sessions.workers.find(w =>
+      w.session?.bridgeRegistrationId === bridge.registrationId && w.session.pid === bridge.mcdkPid,
+    );
+    if (!worker || this.bridge(worker, generation, true).id !== sessionId)
+      throw Error("找不到此 Host Bridge 所属的 MCDK 客户端");
+    requireMcdk165(worker);
+    return this.mcdk(worker, generation, { name: "reload_scripts", arguments: {} }, true);
+  }
+  // 渲染器只能使用插件工具，不能通过插件调用入口执行内置工具。
+  async callPlugin(args) {
+    const worker = this.worker(args.sessionId);
+    requireMcdk165(worker);
+    if (toolSource(worker.session, args.name) !== "plugin")
+      throw Error("此入口只允许调用插件工具");
+    return this.call("call_client_mcdk_tool", args);
+  }
+  async input(worker, generation, envelope, postOnly) {
+    const input = prepareInput(envelope, postOnly || worker.session.background === true);
+    if (input.desktop && this.desktopInputBusy)
+      throw Error("CLIENT_BUSY：另一个客户端正在使用桌面键鼠");
+    if (input.desktop) this.desktopInputBusy = true;
+    try {
+      return await this.mcdk(worker, generation, {
+        name: "mc_input", arguments: input.envelope,
+      }, input.ready);
+    } finally {
+      if (input.desktop) this.desktopInputBusy = false;
+    }
   }
   clients() {
     const bridges = this.debug.snapshot().sessions;
@@ -220,7 +267,7 @@ class AutomationRouter {
           engineVersion: s.engineVersion || null,
           engineDigest: s.engineDigest || null,
           engineProfile: s.engineProfile || null,
-          engineCapabilities: engineCapabilities(s.engineProfile),
+          engineCapabilities: this.sessions.isolation?.verification?.capabilities(s.engineProfile) ?? engineCapabilities(s.engineProfile),
           sourceRoots: s.sourceRoots || [],
           sharedSources: sharedSources(
             s.sourceRoots,
@@ -234,6 +281,9 @@ class AutomationRouter {
           autoJoin: s.autoJoin || null,
           state: b?.state || (s.running ? "connecting" : "ended"),
           generation: b?.connectionGeneration ?? null,
+          mcdkVersion: s.mcdkVersion || null,
+          background: s.background === true,
+          pluginCount: s.pluginCount ?? 0,
           capabilities: {
             logs: true,
             stop: !!s.running,
@@ -512,13 +562,16 @@ class AutomationRouter {
       case "capture_toolbox_window":
         if (!this.captureToolbox) throw Error("当前实例不支持工具箱截图");
         return this.captureToolbox();
-      case "toolbox_status":
+      case "toolbox_status": {
+        const verification = this.sessions.isolation?.verification;
+        const local = verification?.localProfiles() || [];
         return result({
           online: true, version: this.version, buildId: this.buildId,
           ...(this.processStatus ? await this.processStatus() : {}),
           instanceId: this.instanceId,
           clients: this.clients(),
           pendingStarts: this.sessions.pendingStarts || [],
+          hostVerification: verification?.current || null,
           launchRequests: this.launches.size,
           localMultiplayer,
           capabilities: {
@@ -533,9 +586,9 @@ class AutomationRouter {
               !!this.sessions.isolation &&
               this.store.value.settings.IndependentWorlds !== false,
             isolatedHostGameVersions: this.sessions.isolation
-              ? [...isolatedGameVersions]
+              ? [...new Set([...isolatedGameVersions, ...local.map(p => p.version)])]
               : [],
-            gameVersions: profilesForDiscovery(),
+            gameVersions: [...profilesForDiscovery(), ...local],
             autoJoinTransport: this.joiner ? "oreui" : null,
             autoJoinAssertionPolicy: this.joiner ? "pause_preserve" : null,
             terrainAutomation: {
@@ -547,6 +600,7 @@ class AutomationRouter {
             },
           },
         });
+      }
       case "list_clients":
         return result({ clients: this.clients() });
       case "recycle_world":
@@ -667,6 +721,7 @@ class AutomationRouter {
           const id = await this.joiner.launch(
             args.hostSessionId,
             args.playerName,
+            launchOptions(args),
           );
           return result({
             client: this.clients().find((c) => c.sessionId === id),
@@ -675,15 +730,17 @@ class AutomationRouter {
           });
         });
       case "launch_client":
-      case "launch_world":
-        return this.once(name, args, async () => {
+      case "launch_world": {
+        const operation = this.once(name, args, async () => {
           let state;
           if (name === "launch_world") {
             const world = (await this.worlds.list()).worlds.find(
               (w) => w.id === args.worldId,
             );
             if (!world?.profileId) throw Error("存档不存在或未绑定启动配置");
-            state = await this.sessions.start(world.profileId, world.id, null, { debug: true });
+            state = await this.sessions.start(world.profileId, world.id, null, {
+              debug: true, ...launchOptions(args),
+            });
           } else {
             if (args.mode === "profile" && !args.profileId)
               throw Error("profile 模式需要 profileId");
@@ -693,7 +750,7 @@ class AutomationRouter {
               args.mode === "profile" ? args.profileId : null,
               null,
               args.mode === "profile" ? null : { userName: args.playerName },
-              { debug: args.mode !== "blank", playerName: args.playerName },
+              { debug: args.mode !== "blank", playerName: args.playerName, ...launchOptions(args) },
             );
           }
           return result({
@@ -704,6 +761,22 @@ class AutomationRouter {
             requestId: args.requestId,
           });
         });
+        // 首次双主机验收可能比 MCP 请求更久。保留原请求对应的唯一启动操作。
+        if (!this.sessions.isolation?.verification) return operation;
+        let timer;
+        try {
+          const pending = new Promise(resolve => {
+            timer = setTimeout(() => {
+              resolve(result({
+                pending: true,
+                instanceId: this.instanceId, requestId: args.requestId,
+                message: "启动请求仍在排队或处理中。请用相同的请求参数和 requestId 查询启动结果。",
+              }));
+            }, 20000);
+          });
+          return await Promise.race([operation, pending]);
+        } finally { clearTimeout(timer); }
+      }
       case "client_logs": {
         const worker = this.worker(args.sessionId);
         const game = args.channel === "game" ? this.sessions.gameLogs?.snapshot(args.sessionId) : null;
@@ -755,37 +828,45 @@ class AutomationRouter {
           args.generation,
           true,
         );
-        return result(
-          await this.debug.reload({
-            sessionId: b.id,
-            generation: args.generation,
-            action: args.action,
-            confirmed: args.confirmed,
-          }),
-        );
+        const value = await this.debug.reload({
+          sessionId: b.id,
+          generation: args.generation,
+          action: args.action,
+          confirmed: args.confirmed,
+        });
+        return args.action === "mcdk_scripts" ? value : result(value);
       }
-      case "list_client_mcdk_tools":
+      case "client_input": {
+        const worker = this.worker(args.sessionId);
+        requireMcdk165(worker);
+        return this.input(worker, args.generation, { op: args.op, args: args.args ?? {} }, true);
+      }
+      case "list_client_mcdk_tools": {
+        const worker = this.worker(args.sessionId);
+        const { tools } = await this.mcdk(worker, args.generation, null);
+        return result({ tools: tools.map(tool => ({
+          ...tool, source: toolSource(worker.session, tool.name),
+        })) });
+      }
       case "call_client_mcdk_tool": {
         const worker = this.worker(args.sessionId);
-        const check = () => this.bridge(worker, args.generation);
-        check();
-        if (
-          name === "call_client_mcdk_tool" &&
-          /reload|restart/i.test(args.name)
-        )
+        if (/reload|restart/i.test(args.name))
           throw Error("重载请使用 reload_client，以保留采样、拾取与确认保护");
-        const value = await this.proxy(
-          worker,
-          check,
-          name === "call_client_mcdk_tool" ? args : null,
-        );
-        return name === "call_client_mcdk_tool" ? value : result(value);
+        if (args.name === "mc_input" && worker.session.mcdkVersion === "1.6.5")
+          return this.input(worker, args.generation, args.arguments, false);
+        const steps = args.arguments.args?.steps;
+        if (args.name === "mc_input" && (args.arguments.args?.delivery === "post" ||
+            args.arguments.op === "/turn" || (Array.isArray(steps) && steps.some(step => step?.do === "turn"))))
+          throw Error("后台输入与视角控制需要内置 MCDK 1.6.5");
+        return this.mcdk(worker, args.generation, {
+          name: args.name, arguments: args.arguments,
+        });
       }
       case "client_readiness": {
         const state = await this.readiness(args);
         const worker = this.worker(args.sessionId);
         const session = worker.session;
-        const allowed = engineCapabilities(session.engineProfile);
+        const allowed = this.sessions.isolation?.verification?.capabilities(session.engineProfile) ?? engineCapabilities(session.engineProfile);
         const observed = {debug:state.gameIpcConnected && state.debugCapabilityEnabled,
           player:state.playerLoaded, world:state.worldLoaded, window:!!state.window,
           localJoin:session.autoJoin?.phase || null,

@@ -32,6 +32,27 @@ async function setup(t) {
   const id = store.value.projects[0].id;
   return { root, project, store, id };
 }
+test("MCDK 两个开关默认开启，旧设置只补缺失项，分别关闭后跨重启保留", async t => {
+  const { store } = await setup(t);
+  const flags = current => [current.value.settings.McdkBackground, current.value.settings.McdkToolsEnabled];
+  const reopen = async () => {
+    const loaded = new WorkspaceStore(path.dirname(store.file));
+    await loaded.load();
+    return loaded;
+  };
+  assert.deepEqual(flags(store), [true,true]);
+  for (const key of ["McdkBackground","McdkToolsEnabled"]) {
+    const legacy = structuredClone(store.value);
+    delete legacy.settings.McdkBackground;
+    delete legacy.settings.McdkToolsEnabled;
+    legacy.settings[key] = false;
+    await fs.writeFile(store.file, JSON.stringify(legacy));
+    const loaded = await reopen();
+    assert.deepEqual(flags(loaded), key === "McdkBackground" ? [false,true] : [true,false]);
+    await loaded.updateSettings({McdkBackground:false, McdkToolsEnabled:false});
+    assert.deepEqual(flags(await reopen()), [false,false]);
+  }
+});
 test("startup waits for game options and never spawns when applying them fails", async (t) => {
   const { store, id, project } = await setup(t);
   const game = path.join(project, "Game.exe");
