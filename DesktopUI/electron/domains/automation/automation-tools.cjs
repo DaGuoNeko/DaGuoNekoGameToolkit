@@ -12,6 +12,13 @@ const background = {
   description: "仅本次启动覆盖工具箱的后台启动设置。true 使用内置 MCDK 后台模式，不激活游戏窗口，mc_input 只允许 post。省略时沿用全局设置。",
 };
 const launch = { instanceId: text(), requestId: text(), playerName: text(64), background };
+const worldLaunchModes = ["profile", "quick", "last"];
+const worldLaunchMode = {
+  type: "string",
+  enum: worldLaunchModes,
+  default: "last",
+  description: "profile 使用存档绑定的启动配置。quick 使用已保存的快速测试模组清单，无需绑定配置，未保存清单时报错。默认 last 沿用上次启动方式。旧存档没有方式记录时，有清单（含空清单）就用 quick，否则用 profile。",
+};
 const operation = {
   instanceId: text(),
   requestId: text(),
@@ -101,7 +108,7 @@ const tools = [
   tool("capture_toolbox_window", "截取当前工具箱主窗口界面，可能包含未保存草稿。不会切页或抢焦点，不包含独立原生编辑器/游戏窗口；最小化时拒绝。", {}, [], true),
   tool(
     "toolbox_status",
-    "工具箱运行状态与 instanceId，返回本地联机测试指引 localMultiplayer。本地测试默认使用房主 + 多开客户端，不使用远程联机房间页面。工具箱离线时也可调用。",
+    "工具箱运行状态与 instanceId，返回支持的存档启动方式 capabilities.worldLaunchModes 和本地联机测试指引 localMultiplayer。本地测试默认使用房主 + 多开客户端，不使用远程联机房间页面。工具箱离线时也可调用。",
     {},
     [],
     true,
@@ -109,7 +116,7 @@ const tools = [
   tool("open_toolbox", "显示并还原唯一的前台工具箱。没有实例时打开已登记的工具箱；不会启动游戏。"),
   tool(
     "list_clients",
-    "列出本工具箱拥有的客户端、内置 mcdkVersion、后台模式 background 和配置的插件数 pluginCount。后续操作必须指定 sessionId；generation 变化后先重新确认目标。",
+    "列出本工具箱拥有的客户端、内置 mcdkVersion、后台模式 background 和配置的插件数 pluginCount。存档主机的 launchMode 是实际启动方式 profile 或 quick，其他客户端为 null。quickTest 标记快速测试。launchHistoryError 表示启动后未能保存方式，勿重复启动。后续操作必须指定 sessionId；generation 变化后先重新确认目标。",
     {},
     [],
     true,
@@ -121,7 +128,7 @@ const tools = [
     [],
     true,
   ),
-  tool("list_worlds", "列出存档及其绑定配置，只读，不修改存档。", {}, [], true),
+  tool("list_worlds", "只读列出存档、绑定配置、上次启动方式 lastLaunchMode（无记录为 null）和快速测试清单。hasQuickTest 表示已保存清单，quickTestModIds 为模组 ID 数组，空数组表示未勾选模组，null 表示未保存。", {}, [], true),
   tool("scan_world_data", "离线只读扫描已登记存档的已保存对象与业务数据；不启动游戏，不写数据库。最长 120 秒，结果含覆盖和失败信息。使用 requestId 查询或取消；返回后用 read_world_data 分页查看。", { worldId: text(), requestId: text(80), scope: { enum: ["all", "gameplay", "world", "entities"] } }, ["worldId", "requestId"], true),
   tool("read_world_data", "分页查询已有扫描快照。objects 返回业务摘要；relations 可按 id 和 direction 查双向引用；fields 按 id 和 JSON Pointer field 分页读原始字段。未找到不代表不存在。", { requestId: text(80), view: { enum: ["objects", "relations", "fields"] }, kind: text(32), query: { type: "string", maxLength: 256 }, id: text(4096), field: { type: "string", maxLength: 8192 }, direction: { enum: ["both", "incoming", "outgoing"] }, status: { enum: ["resolved", "not-found", "ambiguous", "unknown"] }, offset: { type: "integer", minimum: 0 }, limit: { type: "integer", minimum: 1, maximum: 100 }, includeData: { type: "boolean" } }, ["requestId"], true),
   tool("world_data_scan_state", "查询或取消指定只读扫描任务，取消不影响其他扫描或游戏会话。", { requestId: text(80), cancel: { type: "boolean" } }, ["requestId"], true),
@@ -144,8 +151,8 @@ const tools = [
   ),
   tool(
     "launch_world",
-    "用存档已绑定配置启动主机，本次运行开启调试模组与 MCP，不改配置模板。启动不检查资源内容，如需诊断请单独调用 validate_world_assets。内置 MCDK 配合具备 isolatedHost 能力的构建支持多个不同存档同时运行；同一存档禁止重复启动。未登记开发版首次启动会用两个临时存档验证，进度见 toolbox_status.hostVerification。返回 pending:true 时继续用相同参数和 requestId 重查，直到收到 client 或错误。按返回的 sessionId/generation 分别控制；list_clients.storageMode 是本次实际隔离模式。sharedSources 提示共用源码；若需要独立修改源码，请使用不同目录或工作副本。",
-    { instanceId: text(), requestId: text(), worldId: text(), background },
+    "启动存档主机。默认 mode=last 沿用上次方式，也可指定 profile 或 quick。先用 list_worlds 查看记录，启动后核对 client.launchMode。若有 client.launchHistoryError，游戏已启动但记录保存失败，请核对现有会话，禁止重复启动。本次运行开启调试模组与 MCP，不改配置模板。启动不检查资源内容，validate_world_assets 仅检查绑定配置。内置 MCDK 配合具备 isolatedHost 能力的构建支持多个不同存档同时运行；同一存档禁止重复启动。未登记开发版首次启动会用两个临时存档验证，进度见 toolbox_status.hostVerification。返回 pending:true 时继续用相同参数和 requestId 重查，直到收到 client 或错误。按返回的 sessionId/generation 分别控制；list_clients.storageMode 是本次实际隔离模式。sharedSources 提示共用源码；若需要独立修改源码，请使用不同目录或工作副本。",
+    { instanceId: text(), requestId: text(), worldId: text(), mode: worldLaunchMode, background },
     ["instanceId", "requestId", "worldId"],
   ),
   tool(
@@ -339,7 +346,7 @@ const tools = [
   tool("recycle_world", "将指定存档移入回收站。原目录模式只移除登记入口，原存档不移动。", {...operation,worldId:text()}, ["instanceId","requestId","confirmed","worldId"]),
   tool("restore_world", "恢复指定回收站登记，目标已占用或原位置冲突时停止。", {...operation,worldId:text()}, ["instanceId","requestId","confirmed","worldId"]),
   tool("purge_world", "永久删除指定回收站副本。原目录只移除登记。必须确认清单中的存档 ID 和名称。", {...operation,worldId:text(),name:text(80)}, ["instanceId","requestId","confirmed","worldId","name"]),
-  tool("preview_world_launch", "只读检查存档的有效启动版本、版本来源和主机模式。实际启动仍核对存档占用、配置、目录安全和模组清单。", {worldId:text()}, ["worldId"], true),
+  tool("preview_world_launch", "按与 launch_world 相同的方式只读预览。launchMode 表示本次启动方式，lastLaunchMode 表示上次记录。返回的 mode 表示主机隔离或阻塞状态。另含快速测试清单、有效版本和版本来源。实际启动仍核对存档占用、配置、目录安全和模组清单。", {worldId:text(), mode:worldLaunchMode}, ["worldId"], true),
   tool("probe_dimension_runtime", "读取游戏当前或指定维度的实际运行边界。GetChunkMinPos/GetChunkMaxPos 绑定玩家所在维度，并返回候选 Y 的方块读取；指定 dimension 时会尝试传送并在结束时恢复原维度和位置。", {
     ...target, instanceId: text(), requestId: text(), confirmed: { const: true }, dimension: dimensionId,
     candidateY: { type: "array", maxItems: 32, items: { type: "integer", minimum: -4096, maximum: 4096 } },
@@ -439,4 +446,4 @@ function validate(name, args) {
 const result = (value) => ({
   content: [{ type: "text", text: JSON.stringify(value) }],
 });
-module.exports = { tools, validate, result, localMultiplayer };
+module.exports = { tools, validate, result, localMultiplayer, worldLaunchModes };

@@ -19,7 +19,7 @@ const {
 } = require("./world-packs.cjs");
 const { AUTO_IMPORT_PROFILE } = require("../../../shared/world-import-model.cjs");
 const { validateWorldAssets } = require("./asset-validation.cjs");
-const { validateModIds } = require("../reload/quick-test.cjs");
+const { validateModIds, assertLaunchSelection } = require("../reload/quick-test.cjs");
 const FORMAT = "DaGuoNekoGameToolkit.WorldLibrary/1";
 const RULE_KEYS = [
   "enable_cheats",
@@ -810,13 +810,18 @@ class WorldLibrary {
       return true;
     });
   }
-  saveQuickTest(id, modIds) {
-    const checked = validateModIds(modIds);
+  recordLaunch(id, mode, modIds, expected) {
+    if (mode !== "profile" && mode !== "quick") throw Error("存档启动方式无效");
+    const checked = mode === "quick" ? validateModIds(modIds) : null;
     return this.run(async () => {
       const data = await this.read(),
         w = this.find(data, null, id);
       if (w.deletedAt || w.copying) throw Error("存档已删除或复制未完成");
-      w.quickTestModIds = checked;
+      if (expected) assertLaunchSelection(w, expected);
+      if (w.lastLaunchMode === mode && (mode === "profile" ||
+          JSON.stringify(w.quickTestModIds) === JSON.stringify(checked))) return;
+      w.lastLaunchMode = mode;
+      if (mode === "quick") w.quickTestModIds = checked;
       await this.write(data);
     });
   }

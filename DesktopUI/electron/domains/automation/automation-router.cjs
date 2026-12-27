@@ -4,11 +4,13 @@ const { inspectWindow, readinessCode, gameplayUIs } = require("./automation-obse
 const { settingsSchema, select, projectView } = require("./automation-config.cjs");
 const { captureScene } = require("./automation-scene.cjs");
 const { AssertionTracker } = require("./assertion-tracker.cjs");
+const { worldLaunchInfo } = require("../reload/quick-test.cjs");
 const { AUTO_IMPORT_PROFILE } = require("../../../shared/world-import-model.cjs");
 const {
   validate,
   result,
   localMultiplayer,
+  worldLaunchModes,
 } = require("./automation-tools.cjs");
 const { withMcdk } = require("./mcp-endpoint.cjs");
 const { prepareInput, requireMcdk165, toolSource } = require("./mcdk-operations.cjs");
@@ -262,6 +264,9 @@ class AutomationRouter {
           role: s.role,
           worldId: s.worldId,
           worldName: s.worldName,
+          launchMode: s.role === "world" ? (s.quickTest ? "quick" : "profile") : null,
+          launchHistoryError: s.launchHistoryError || null,
+          quickTest: !!s.quickTest,
           storageMode: s.storageMode || "shared",
           isolationReason: s.isolationReason || null,
           engineVersion: s.engineVersion || null,
@@ -582,6 +587,7 @@ class AutomationRouter {
             effectPreview: { skin:true, model:true, texture:true, animation:true, controller:true, toolboxWindow:true, gameValidated:false },
             actionDesign: { format:1, views:["first","third"], capture:true, clientRequiresPack:true },
             autoJoin: !!this.joiner,
+            worldLaunchModes,
             isolatedWorldHosts:
               !!this.sessions.isolation &&
               this.store.value.settings.IndependentWorlds !== false,
@@ -614,7 +620,7 @@ class AutomationRouter {
           return result({worldId:id, status:name === "purge_world" ? "deleted" : name === "restore_world" ? "restored" : "recycled"});
         });
       case "preview_world_launch":
-        return result(await this.sessions.previewWorld(args.worldId).catch((error) => ({
+        return result(await this.sessions.previewWorld(args.worldId, null, args.mode ?? "last").catch((error) => ({
           worldId: args.worldId, mode: "blocked", reason: error.message,
         })));
       case "list_launch_profiles":
@@ -696,6 +702,7 @@ class AutomationRouter {
             id: w.id,
             name: w.name,
             profileId: w.profileId,
+            ...worldLaunchInfo(w),
             deletedAt: w.deletedAt,
             deleted: !!w.deleted,
             copying: !!w.copying,
@@ -734,12 +741,8 @@ class AutomationRouter {
         const operation = this.once(name, args, async () => {
           let state;
           if (name === "launch_world") {
-            const world = (await this.worlds.list()).worlds.find(
-              (w) => w.id === args.worldId,
-            );
-            if (!world?.profileId) throw Error("存档不存在或未绑定启动配置");
-            state = await this.sessions.start(world.profileId, world.id, null, {
-              debug: true, ...launchOptions(args),
+            state = await this.sessions.start(null, args.worldId, null, {
+              debug: true, ...launchOptions(args), worldMode: args.mode ?? "last",
             });
           } else {
             if (args.mode === "profile" && !args.profileId)

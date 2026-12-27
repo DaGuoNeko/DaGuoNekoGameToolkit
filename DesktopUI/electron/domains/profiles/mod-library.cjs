@@ -72,7 +72,7 @@ class ModLibrary {
     }
     return added;
   }
-  async read() {
+  async read({ initialize = true } = {}) {
     let text;
     try {
       const stat = await fs.lstat(this.file);
@@ -85,6 +85,8 @@ class ModLibrary {
       text = await fs.readFile(this.file, "utf8");
     } catch (e) {
       if (e.code !== "ENOENT") throw e;
+      // 预览或复用已有快速测试不能扫描配置并生成与原清单不匹配的新 ID。
+      if (!initialize) return { data: {format: FORMAT, mods: []}, revision: null, warnings: [] };
       const { entries, warnings } = await this.collect();
       const data = { format: FORMAT, mods: [] };
       this.merge(data, entries);
@@ -139,8 +141,8 @@ class ModLibrary {
     }
     return { mods, revision: value.revision, warnings: value.warnings };
   }
-  list() {
-    return this.run(async () => this.present(await this.read()));
+  list(options) {
+    return this.run(async () => this.present(await this.read(options)));
   }
   folder({ id, profileId, index, expectedPath }) {
     return this.run(async () => {

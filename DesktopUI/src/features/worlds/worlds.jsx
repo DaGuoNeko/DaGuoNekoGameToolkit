@@ -174,7 +174,9 @@ export function WorldHome({
     };
   }, [
     runtimeState.revision > 0
-      ? runtimeState.sessions?.map((s) => s.id + ":" + s.running).join("|")
+      // 等启动方式及清单落盘后刷新，避免启动器先发布 running 时读取旧索引版本。
+      ? runtimeState.sessions?.filter(s => !s.running || s.role === "menu" || s.launchMode)
+          .map(s => s.id + ":" + s.running).join("|")
       : "",
   ]);
   useEffect(() => {

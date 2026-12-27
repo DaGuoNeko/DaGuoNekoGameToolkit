@@ -14,6 +14,20 @@
 
 通过 `preview_world_launch.engineCapabilities` 查看单项准入。启动后 `client_readiness.engine` 分开报告当前构建的准入和运行时观测结果，后者包括调试连接、玩家、世界、窗口、隔离和本机入房阶段。未知构建的本机自动入房只能尝试，调试可用不会赋予独立主机或来宾权限。
 
+### 复用存档启动方式
+
+先核对 `toolbox_status.capabilities.worldLaunchModes` 和当前 MCP 工具的参数。旧版 `launch_world` 只按绑定配置启动。已升级工具箱而当前连接仍无 `mode` 时，重新连接 MCP。
+
+| `launch_world` 和 `preview_world_launch` 的 `mode` | 选择规则 |
+| --- | --- |
+| `last`（默认） | 使用这张存档上次的启动方式。旧索引没有方式记录时，有快速测试清单就按快速测试启动，否则按绑定配置启动。 |
+| `quick` | 使用该存档上次快速测试保存的勾选顺序、全局游戏程序和默认参数。无需永久配置。没有清单时先在桌面端做一次快速测试。 |
+| `profile` | 使用该存档当前绑定的配置。即使上次是快速测试，也按此配置启动。 |
+
+`list_worlds` 的 `lastLaunchMode` 为 `profile`、`quick` 或 `null`（没有方式记录）。`hasQuickTest` 标明是否有清单，`quickTestModIds: []` 表示未勾选任何外部模组，`null` 表示没有保存过清单。普通启动不删除这份清单。预览和启动回执的 `launchMode` 表示解析后的实际方式，预览结果中的 `mode` 仍表示隔离、共享或阻塞状态。
+
+选择会在实际启动时重新核对。绑定配置失效、快速测试模组被移除或目录不可用时，会报错并停止，不会自动换成另一种方式。使用 `list_clients` 检查目标会话。如果回执带有 `launchHistoryError`，说明启动器已经创建，但启动记录写入失败，请勿重复启动。重进世界用 `reload_client`，已退出的存档用新的 `requestId` 调用 `launch_world`。
+
 ### MCDK 1.6.5 的会话工具
 
 - `launch_world`、`launch_client`、`launch_joined_client` 可以传 `background:true`。省略则沿用全局设置。后台会话不使用系统键鼠投递，工具箱继续管理自己的隔离和进程。会话就绪后核对 `list_clients` 返回的版本、后台标记、插件数量、sessionId 和 generation。

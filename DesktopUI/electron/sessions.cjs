@@ -12,7 +12,7 @@ const { menuPlayerName } = require("./domains/client/menu-name.cjs");
 const { allocateMcp } = require("./domains/automation/mcp-endpoint.cjs");
 const { normalizeActions } = require("./domains/worlds/world-actions.cjs");
 const { applyWindowSize } = require("./window-size.cjs");
-const { quickTestMods } = require("./domains/reload/quick-test.cjs");
+const { quickTestMods, worldLaunchInfo, resolveWorldMode, savedQuickTest, assertLaunchSelection } = require("./domains/reload/quick-test.cjs");
 const { sourceSelection } = require("./domains/reload/reload-sources.cjs");
 const { inspectEngine } = require("./domains/client/engine-profiles.cjs");
 const { MCDK_VERSION, MCDK_TRACY_HASH } = require("./mcdk-runtime.cjs");
@@ -413,7 +413,20 @@ class Sessions extends EventEmitter {
       }
     }, null, true);
   }
-  async previewWorld(worldId, replacement = null) {
+  quickSnapshot(mods, id, root) {
+    return {
+      project: { id, name: "快速测试（默认参数）", root },
+      revision: null,
+      exists: true,
+      config: {
+        ...profileDefaults(),
+        included_mod_dirs: mods,
+        include_debug_mod: true,
+        mcp_server_config: { enabled: true },
+      },
+    };
+  }
+  async previewWorld(worldId, replacement = null, mode = "profile") {
     await this.store.queue;
     await this.profiles?.queue.catch(() => {});
     const running = this.runningWorlds(replacement?.sessionId);
@@ -423,9 +436,17 @@ class Sessions extends EventEmitter {
     if (info.deleted || world.copying || (info.present && !info.ready) || (world.linkedPath && !info.ready))
       throw Error("存档目录不可用，请检查是否已移动或复制完成");
     const profileId = world.profileId || world.projectId;
-    const snapshot = replacement?.snapshot || await (this.profiles
-      ? this.profiles.read(profileId)
-      : this.store.readProject(profileId));
+    const launchMode = replacement ? mode : resolveWorldMode(world, mode);
+    let snapshot = replacement?.snapshot;
+    if (!snapshot) {
+      if (launchMode === "quick") {
+        const { mods } = await savedQuickTest(this.modLibrary, world.quickTestModIds);
+        snapshot = this.quickSnapshot(mods, null, path.dirname(this.store.file));
+      } else {
+        if (!profileId) throw Error("存档未绑定启动配置");
+        snapshot = await (this.profiles ? this.profiles.read(profileId) : this.store.readProject(profileId));
+      }
+    }
     if (!(replacement?.config || snapshot.config)) throw Error(snapshot.error || "存档未绑定可用的启动配置");
     const profile = snapshot.project || this.store.project(profileId);
     const { config, gameSource } = this.resolveGame(replacement?.config || snapshot.config, profile);
@@ -443,7 +464,8 @@ class Sessions extends EventEmitter {
     if (replacement && running.length && assessment.hostVerification?.status === "pending")
       throw Error("新版游戏尚未完成独立主机验证，已保留原会话。请先完成验证再与其他存档同时运行");
     if (info.present) await assertLaunchVersion(info.path, engine.version);
-    return { worldId, gameSource, engineVersion: engine.version, engineCapabilities:engine.capabilities,
+    return { worldId, gameSource, launchMode, ...worldLaunchInfo(world),
+      engineVersion: engine.version, engineCapabilities:engine.capabilities,
       hostVerification: assessment.hostVerification || null,
       mode: assessment.reason ? "shared" : "isolated", reason: assessment.reason };
   }
@@ -466,7 +488,7 @@ class Sessions extends EventEmitter {
       automation?.restartReservation !== this.restartReservation
     )
       throw Error("正在按最新配置重启，请等待完成");
-    const quickTest = automation?.quickTest;
+    let quickTest = automation?.quickTest;
     if (worldId) this.assertWorldCanStart(worldId, this.runningWorlds());
     let finishStart;
     const transition = { worldId, settled: new Promise(resolve => { finishStart = resolve; }) };
@@ -488,24 +510,28 @@ class Sessions extends EventEmitter {
           automation?.externalDataRoot || path.join(path.dirname(this.store.file), "runs"),
           runId,
         );
-      let snapshot, profile;
+      let snapshot, profile, savedMods, launchWorld;
+      // MCP 的 last 在拿到启动队列和该存档的锁之后解析，不使用排队前的旧绑定。
+      if (automation?.worldMode !== undefined) {
+        launchWorld = worlds.find(await worlds.read(), null, worldId);
+        if (launchWorld.deletedAt || launchWorld.copying) throw Error("存档已删除或复制未完成");
+        const mode = resolveWorldMode(launchWorld, automation.worldMode);
+        if (mode === "quick") {
+          const saved = await savedQuickTest(this.modLibrary, launchWorld.quickTestModIds);
+          quickTest = saved.selection;
+          savedMods = saved.mods;
+        } else {
+          profileId = launchWorld.profileId || launchWorld.projectId;
+          if (!profileId) throw Error("存档未绑定启动配置");
+        }
+      }
       if (quickTest) {
         if (!worldId || blank || automation?.runtimeConfig)
           throw Error("快速测试需要指定存档");
-        const mods = await quickTestMods(this.modLibrary, quickTest);
         profileId = "quick-" + runId;
-        profile = { id: profileId, name: "快速测试（默认参数）", root: runDir };
-        snapshot = {
-          project: profile,
-          revision: null,
-          exists: true,
-          config: {
-            ...profileDefaults(),
-            included_mod_dirs: mods,
-            include_debug_mod: true,
-            mcp_server_config: { enabled: true },
-          },
-        };
+        const mods = savedMods ?? await quickTestMods(this.modLibrary, quickTest);
+        snapshot = this.quickSnapshot(mods, profileId, runDir);
+        profile = snapshot.project;
       } else if (blank) {
         profileId = "blank-" + runId;
         profile = {
@@ -576,7 +602,9 @@ class Sessions extends EventEmitter {
       let engine = await this.engineInfo(config.game_executable_path);
       const checkWorldVersion = async () => {
         if (!worldId) return;
-        const info = await worlds.inspect(worlds.find(await worlds.read(), null, worldId));
+        const current = worlds.find(await worlds.read(), null, worldId);
+        assertLaunchSelection(current, launchWorld);
+        const info = await worlds.inspect(current);
         if (info.present) await assertLaunchVersion(info.path, engine.version);
       };
       if (
@@ -591,8 +619,8 @@ class Sessions extends EventEmitter {
           !!quickTest,
           config.included_mod_dirs,
         );
-        if (quickTest)
-          await worlds.saveQuickTest(worldId, quickTest.modIds);
+        if (launchWorld) assertLaunchSelection(world, launchWorld);
+        launchWorld = world;
         launchActions = normalizeActions(world.actions);
         config = await this.configureWorld(world, config, profile);
         const launcher = this.store.value.settings.LauncherPath || this.runtime;
@@ -855,6 +883,19 @@ class Sessions extends EventEmitter {
         actualWorldPath: isolated?.actualWorld || null,
         sourceRoots,
       });
+      // 启动器创建成功后再记录，准备失败不能把此前的清单或启动方式冲掉。
+      // 记录失败时本次进程已经存在，仍需向调用方返回它的真实会话。
+      if (worldId && worlds === this.worlds && launchSource.mode !== "snapshot") {
+        try {
+          await worlds.recordLaunch(worldId, launchSource.mode, quickTest?.modIds, launchWorld);
+        } catch (error) {
+          const message = "游戏已启动，但未能保存本次启动方式：" + error.message;
+          worker.session.launchHistoryError = message;
+          worker.log("stderr", message);
+          this.onError({ method: "launch.history", message, worldId, sessionId: worker.session.id });
+        }
+      }
+      worker.session.launchMode = worldId ? launchSource.mode : null;
       if (!worldId && this.menuName) {
         worker.session.playerNameStatus = "applying";
         try {

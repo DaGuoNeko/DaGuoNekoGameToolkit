@@ -273,6 +273,79 @@ test("MCP asset diagnostics run only on request and never gate launch_world", as
   await assert.rejects(router.call("launch_world",{...args,requestId:"old",assetPreflight:"strict"}),/工具参数无效/);
   assert.deepEqual(calls.map(c=>c[0]),["inspect","start"]);
 });
+test("MCP 存档列表区分未保存、空清单和上次方式，只公开约定字段", async () => {
+  const { router } = fixture();
+  const modIds = ["11111111-1111-1111-1111-111111111111"];
+  router.worlds.list = async () => ({ worlds: [
+    { id: "new", profileId: "profile", path: "private" },
+    { id: "legacy", quickTestModIds: [] },
+    { id: "quick", lastLaunchMode: "quick", quickTestModIds: modIds },
+    { id: "bound", profileId: "profile", lastLaunchMode: "profile", quickTestModIds: modIds },
+  ] });
+  const { worlds } = json(await router.call("list_worlds"));
+  assert.equal("path" in worlds[0], false);
+  assert.equal(worlds[3].profileId, "profile");
+  assert.deepEqual(worlds.map(w => [w.id, w.lastLaunchMode, w.hasQuickTest, w.quickTestModIds]), [
+    ["new", null, false, null],
+    ["legacy", null, true, []],
+    ["quick", "quick", true, modIds],
+    ["bound", "profile", true, modIds],
+  ]);
+});
+test("MCP 存档启动与预览共用方式参数，保留隔离状态并拒绝非法输入", async () => {
+  const { router, calls, workers } = fixture();
+  const instanceId = router.instanceId;
+  router.worlds.list = async () => assert.fail("应在会话启动队列内解析存档和配置");
+  for (const [fields, launchMode] of [
+    [{}, "quick"],
+    [{ mode: "last" }, "profile"],
+    [{ mode: "quick" }, "quick"],
+    [{ mode: "profile" }, "profile"],
+  ]) {
+    const mode = fields.mode ?? "last";
+    const quickTest = launchMode === "quick", worldId = quickTest ? "unbound" : "bound";
+    const options = { instanceId, worldId, ...fields, requestId: fields.mode ?? "default" };
+    const preview = {
+      worldId, mode: "isolated", launchMode, lastLaunchMode: quickTest ? null : "profile",
+      hasQuickTest: true, quickTestModIds: [],
+    };
+    router.sessions.previewWorld = async (...args) => {
+      calls.push(["preview", ...args]);
+      return preview;
+    };
+    Object.assign(workers[1].session, { role: "world", worldId, quickTest });
+    assert.deepEqual(json(await router.call("preview_world_launch", { worldId, ...fields })), preview);
+    assert.deepEqual(calls.at(-1), ["preview", worldId, null, mode]);
+    const { client } = json(await router.call("launch_world", options));
+    assert.deepEqual(calls.at(-1), ["start", null, worldId, null, { debug: true, worldMode: mode }]);
+    assert.equal(client.launchMode, preview.launchMode);
+    assert.equal(client.quickTest, quickTest);
+    assert.equal(client.launchHistoryError, null);
+    const { clients } = json(await router.call("list_clients"));
+    assert.equal(clients[0].launchMode, null);
+    assert.equal(clients[0].quickTest, false);
+    assert.deepEqual(clients[1], client);
+  }
+  for (const fields of [{ mode: "debug" }, { mode: null }, { mode: "" }, { mode: "quick", modIds: [] }]) {
+    const args = { worldId: "world", ...fields };
+    await assert.rejects(router.call("preview_world_launch", args), /参数无效/);
+    await assert.rejects(router.call("launch_world", { ...args, instanceId, requestId: "invalid" }), /参数无效/);
+  }
+  assert.equal(calls.length, 8);
+});
+test("MCP 快速测试缺失清单时回传失败，不切换方式或重复启动", async () => {
+  const { router, calls } = fixture();
+  const args = { worldId: "world", mode: "quick" };
+  const reason = "未保存快速测试清单";
+  router.sessions.previewWorld = async () => { throw Error(reason); };
+  assert.deepEqual(json(await router.call("preview_world_launch", args)), { worldId: "world", mode: "blocked", reason });
+  router.sessions.start = async (...params) => { calls.push(params); throw Error(reason); };
+  const request = { ...args, instanceId: router.instanceId, requestId: "missing" };
+  await assert.rejects(router.call("launch_world", request), { message: reason });
+  await assert.rejects(router.call("launch_world", request), { message: reason });
+  await assert.rejects(router.call("launch_world", { ...request, mode: "profile" }), /requestId/);
+  assert.deepEqual(calls, [[null, "world", null, { debug: true, worldMode: "quick" }]]);
+});
 test("MCP reports isolated engine versions and the actual running compatibility reason", async () => {
   const { router, workers } = fixture();
   router.sessions.isolation = {};
@@ -321,6 +394,7 @@ test("首次验证期间 MCP 返回排队状态，同一请求只启动一次并
   const first=router.call("launch_world",args);
   t.mock.timers.tick(20000);
   assert.equal(json(await first).pending,true);
+  await assert.rejects(router.call("launch_world",{...args,mode:"quick"}),/requestId/);
   router.sessions.isolation.verification.current={version,message:"A"};
   const status=json(await router.call("toolbox_status"));
   assert.equal(status.hostVerification.message,"A");
@@ -665,10 +739,10 @@ test("launch retries deduplicate, preserve names, serialize starts and reject re
   });
   assert.deepEqual(calls.at(-1), [
     "start",
-    "profile",
+    null,
     "world",
     null,
-    { debug: true },
+    { debug: true, worldMode: "last" },
   ]);
 });
 test("MCP 三类启动均保留显式后台选择，省略时沿用设置，重试不可更改参数", async () => {
@@ -781,7 +855,7 @@ test("joined-client MCP deduplicates startup and exposes background join state",
 });
 test("authenticated loopback bridge + real SDK stdio client supports offline tools, blocks browser and foreign token", async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "dgn-automation-"));
-  const { router } = fixture(),
+  const { router, workers, calls } = fixture(),
     bridge = new AutomationBridge(root, router);
   const registry = path.join(root, "DaGuoNeko_GameToolkit");
   let shown = 0;
@@ -834,12 +908,33 @@ test("authenticated loopback bridge + real SDK stdio client supports offline too
   assert.match(client.getInstructions(), /只有用户明确要求远程联机/);
   assert.equal(json(await client.callTool({ name: "open_toolbox" })).instanceId, router.instanceId);
   assert.equal(shown, 1);
-  const guidance = json(
+  const status = json(
     await client.callTool({ name: "toolbox_status", arguments: {} }),
-  ).localMultiplayer;
+  );
+  const guidance = status.localMultiplayer;
   assert.equal(guidance.scope, "local_host_and_clients");
   assert.ok(guidance.steps.includes("launch_joined_client"));
-  assert.deepEqual((await client.listTools()).tools.map(t => t.name), require("../electron/domains/automation/automation-tools.cjs").tools.map(t => t.name));
+  const { tools } = await client.listTools();
+  assert.deepEqual(tools.map(t => t.name), require("../electron/domains/automation/automation-tools.cjs").tools.map(t => t.name));
+  assert.deepEqual(status.capabilities.worldLaunchModes, ["profile", "quick", "last"]);
+  for (const name of ["launch_world", "preview_world_launch"]) {
+    const { inputSchema } = tools.find(t => t.name === name);
+    assert.deepEqual(inputSchema.properties.mode.enum, status.capabilities.worldLaunchModes);
+    assert.equal(inputSchema.properties.mode.default, "last");
+    assert(!inputSchema.required.includes("mode"));
+  }
+  const worldId = "unbound", launchHistoryError = "未能保存本次启动方式";
+  router.worlds.list = async () => ({ worlds: [{ id: worldId, quickTestModIds: [] }] });
+  const [world] = json(await client.callTool({ name: "list_worlds" })).worlds;
+  assert.equal(world.hasQuickTest, true);
+  assert.deepEqual(world.quickTestModIds, []);
+  Object.assign(workers[1].session, { role: "world", worldId, quickTest: true, launchHistoryError });
+  const request = { instanceId: status.instanceId, requestId: "stdio-quick", worldId: world.id, mode: "quick" };
+  const started = json(await client.callTool({ name: "launch_world", arguments: request })).client;
+  assert.equal(started.launchMode, "quick");
+  assert.equal(started.launchHistoryError, launchHistoryError);
+  assert.deepEqual(json(await client.callTool({ name: "list_clients" })).clients[1], started);
+  assert.deepEqual(calls, [["start", null, worldId, null, { debug: true, worldMode: "quick" }]]);
   assert.equal(
     json(await client.callTool({ name: "toolbox_status", arguments: {} }))
       .online,

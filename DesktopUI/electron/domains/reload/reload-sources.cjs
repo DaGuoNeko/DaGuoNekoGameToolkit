@@ -2,7 +2,7 @@ const fs = require("node:fs/promises"),
   path = require("node:path"),
   crypto = require("node:crypto");
 const { resolvePaths, profileDefaults } = require("../profiles/profiles.cjs");
-const { quickTestMods } = require("./quick-test.cjs");
+const { savedQuickTest } = require("./quick-test.cjs");
 const { assertPackPaths } = require("../worlds/world-packs.cjs");
 const hash = (value) =>
   crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -51,14 +51,11 @@ class ReloadSources {
         throw Error("目标存档已删除或尚未准备完成");
     }
     if (source.mode === "quick") {
-      const catalog = await modLibrary.list();
-      quickTest = {
-        modIds: world.quickTestModIds || source.modIds,
-        revision: catalog.revision,
-      };
+      const saved = await savedQuickTest(modLibrary, world.quickTestModIds ?? source.modIds);
+      quickTest = saved.selection;
       config = {
         ...profileDefaults(),
-        included_mod_dirs: await quickTestMods(modLibrary, quickTest),
+        included_mod_dirs: saved.mods,
       };
       snapshot = {
         revision: hash(quickTest),
@@ -208,7 +205,7 @@ class ReloadSources {
         sessionId: worker.session.id,
         snapshot: latest.snapshot,
         config: latest.config,
-      });
+      }, latest.quickTest ? "quick" : "profile");
       if (
         latest.token !== context.token ||
         (await this.latest(worker)).token !== context.token

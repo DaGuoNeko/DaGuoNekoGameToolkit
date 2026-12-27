@@ -108,6 +108,7 @@ const server = new Server(
     capabilities: { tools: {} },
     instructions:
       "大果喵工具箱负责多客户端生命周期与定向路由，原 mcdk_game 保留。先 toolbox_status/list_clients 确认 instanceId、sessionId 与 generation。" +
+      "核对 toolbox_status.capabilities.worldLaunchModes，用 list_worlds 查看 lastLaunchMode 和快速测试清单。launch_world 与 preview_world_launch 默认 mode=last 沿用上次方式，可指定 profile 使用绑定配置或 quick 使用已保存清单。用 launchMode 核对实际方式。" +
       localMultiplayer.guidance +
       localMultiplayer.remoteRooms +
       "launch_client 保留主菜单，自动入房优先 launch_joined_client。内置 MCDK 1.6.5 用 client_input 后台投递，视角用 /turn，精确重载用 reload_client 的 mcdk_scripts。各客户端的桌面键鼠仍需串行操作。代码/重载/输入超时结果未知，禁止自动重放。关闭前保存游戏。",

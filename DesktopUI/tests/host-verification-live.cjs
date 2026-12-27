@@ -209,7 +209,8 @@ async function main() {
     }
   }
 }
-main().catch(async error => {
+module.exports = { removeTestRoots };
+if (require.main === module) main().catch(async error => {
   process.exitCode=1;
   await log("FAIL " + error.message.slice(0,650));
 });

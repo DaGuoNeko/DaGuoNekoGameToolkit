@@ -10,7 +10,18 @@ const { Profiles } = require("../electron/domains/profiles/profiles.cjs");
 const { WorldLibrary } = require("../electron/domains/worlds/worlds.cjs");
 const { ModLibrary } = require("../electron/domains/profiles/mod-library.cjs");
 const { Sessions } = require("../electron/sessions.cjs");
-const { validateModIds, quickTestMods } = require("../electron/domains/reload/quick-test.cjs");
+const { validateModIds, quickTestMods, resolveWorldMode, worldLaunchInfo } = require("../electron/domains/reload/quick-test.cjs");
+test("上次启动方式兼容旧索引，区分空清单、未保存和无效数据", () => {
+  assert.deepEqual(worldLaunchInfo({}), {lastLaunchMode:null, hasQuickTest:false, quickTestModIds:null});
+  assert.equal(resolveWorldMode({}, "last"), "profile");
+  assert.equal(resolveWorldMode({quickTestModIds:[]}, "last"), "quick");
+  assert.equal(resolveWorldMode({lastLaunchMode:"profile",quickTestModIds:[]}, "last"), "profile");
+  assert.equal(resolveWorldMode({lastLaunchMode:"profile",quickTestModIds:[]}, "quick"), "quick");
+  assert.equal(resolveWorldMode({lastLaunchMode:"quick"}, "profile"), "profile");
+  assert.throws(()=>resolveWorldMode({},"quick"),/还没有快速测试记录/);
+  assert.throws(()=>resolveWorldMode({lastLaunchMode:"quick"},"last"),/还没有快速测试记录/);
+  assert.throws(()=>resolveWorldMode({lastLaunchMode:"invalid"},"last"),/无效/);
+});
 test("quick mod selection rejects stale catalogs, duplicates, unavailable and removed entries", async () => {
   const id = "11111111-1111-1111-1111-111111111111";
   const catalog = {
@@ -153,4 +164,17 @@ test("quick world launch works without any profiles, persists choices and keeps 
   );
   assert.deepEqual(empty.included_mod_dirs, []);
   assert.deepEqual((await worlds.list()).worlds[0].quickTestModIds, []);
+  assert.equal((await worlds.list()).worlds[0].lastLaunchMode, "quick");
+  await sessions.stop(sessions.session.id);
+  // 配置已移除，也可从空清单预览和启动；不会创建新的永久配置。
+  const preview = await sessions.previewWorld(world.id, null, "last");
+  assert.equal(preview.launchMode, "quick");
+  assert.deepEqual(preview.quickTestModIds, []);
+  await sessions.start(null,world.id,null,{debug:true,worldMode:"last"});
+  assert.equal(sessions.current.session.launchMode,"quick");
+  assert.deepEqual(sessions.current.sourceSnapshot.config.included_mod_dirs,[]);
+  assert.equal(store.value.projects.length,0);
+  await sessions.stop(sessions.session.id);
+  await assert.rejects(sessions.start(null,world.id,null,{worldMode:"profile"}),/项目|配置/);
+  assert.equal((await worlds.list()).worlds[0].lastLaunchMode,"quick");
 });
